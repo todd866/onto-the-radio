@@ -59,7 +59,12 @@ public enum ManifoldRadioClient {
         let wEnv = try decoder.decode(WorksEnvelope.self, from: wBytes)
         let lEnv = try decoder.decode(LensesEnvelope.self, from: lBytes)
         let rEnv = try decoder.decode(ReputationEnvelope.self, from: rBytes)
-        return (wEnv.works, lEnv.lenses, rEnv.contributors)
+        let lenses = lEnv.lenses.map { lens in
+            var result = lens
+            result.source = .manifold
+            return result
+        }
+        return (wEnv.works, lenses, rEnv.contributors)
     }
 
     /// Built-in CC0 / Public-Domain showcase works with verified HTTP 200 MP3 streams so
@@ -494,15 +499,13 @@ public enum ManifoldRadioClient {
             issuer: "ed25519:82PCkbYGhiH595pnzwEKVxg-hBZGsURhGzvpRPwYfLQ",
             issuerHandle: "canon.steward",
             modelId: "embeddinggemma-2",
-            subscribers: 319,
-            completionRate: 0.94,
             anchors: [
                 RadioLensAnchor(workId: "mbid:1b642322-7c90-4a8e-9b52-33f672941a64", weight: 1.0, mark: "good"),
                 RadioLensAnchor(workId: "mbid:f0d2b6c2-9f4e-4b3b-891c-8398409e2736", weight: 0.95, mark: "good"),
                 RadioLensAnchor(workId: "mbid:28475649-0487-4258-e078-557685940378", weight: 0.88, mark: "good"),
                 RadioLensAnchor(workId: "mbid:84031205-6043-4814-e634-113241506934", weight: 0.92, mark: "good")
             ],
-            signatureValid: true
+            source: .bundled
         ),
         RadioLens(
             id: "lens:radio:motorik-pulse",
@@ -512,15 +515,13 @@ public enum ManifoldRadioClient {
             issuer: "ed25519:82PCkbYGhiH595pnzwEKVxg-hBZGsURhGzvpRPwYfLQ",
             issuerHandle: "canon.steward",
             modelId: "embeddinggemma-2",
-            subscribers: 267,
-            completionRate: 0.91,
             anchors: [
                 RadioLensAnchor(workId: "mbid:e317a495-2189-4138-8635-5a817c910421", weight: 1.0, mark: "good"),
                 RadioLensAnchor(workId: "mbid:a4298374-9201-438a-b829-174829104722", weight: 0.94, mark: "good"),
                 RadioLensAnchor(workId: "mbid:51829304-1290-4a81-9f31-882910492811", weight: 0.91, mark: "good"),
                 RadioLensAnchor(workId: "mbid:73920194-5932-4d03-9b23-002130495823", weight: 0.89, mark: "good")
             ],
-            signatureValid: true
+            source: .bundled
         ),
         RadioLens(
             id: "lens:radio:chamber-focus",
@@ -530,15 +531,13 @@ public enum ManifoldRadioClient {
             issuer: "ed25519:FTDs9aCjfVcsUDiZyq2SNyHaep2thFBDRSnNcLcmBfo",
             issuerHandle: "archive.curator",
             modelId: "embeddinggemma-2",
-            subscribers: 184,
-            completionRate: 0.92,
             anchors: [
                 RadioLensAnchor(workId: "mbid:7f5c1a38-44d3-4259-9a81-16f17eb8bc31", weight: 1.0, mark: "good"),
                 RadioLensAnchor(workId: "mbid:41b02769-8872-4a45-8754-2b79383c3614", weight: 0.95, mark: "good"),
                 RadioLensAnchor(workId: "mbid:95142316-7154-4f25-bd45-224352617045", weight: 0.86, mark: "good"),
                 RadioLensAnchor(workId: "mbid:06253427-8265-4036-ce56-335463728156", weight: 0.85, mark: "good")
             ],
-            signatureValid: true
+            source: .bundled
         ),
         RadioLens(
             id: "lens:radio:jazz-miles-orbit",
@@ -548,8 +547,6 @@ public enum ManifoldRadioClient {
             issuer: "ed25519:82PCkbYGhiH595pnzwEKVxg-hBZGsURhGzvpRPwYfLQ",
             issuerHandle: "canon.steward",
             modelId: "embeddinggemma-2",
-            subscribers: 412,
-            completionRate: 0.95,
             anchors: [
                 RadioLensAnchor(workId: "mbid:95142316-7154-4f25-bd45-224352617045", weight: 1.0, mark: "good"),
                 RadioLensAnchor(workId: "mbid:a21a9293-31f7-504c-9d9f-d4a4ec0bd6e2", weight: 0.96, mark: "good"),
@@ -557,7 +554,7 @@ public enum ManifoldRadioClient {
                 RadioLensAnchor(workId: "mbid:e941c1ff-3620-50f4-8590-9df10c78eceb", weight: 0.9, mark: "good"),
                 RadioLensAnchor(workId: "mbid:912241ed-7bf9-5ab4-af62-b2eede1437ba", weight: 0.88, mark: "good")
             ],
-            signatureValid: true
+            source: .bundled
         ),
         RadioLens(
             id: "lens:radio:classical-heavy",
@@ -567,8 +564,6 @@ public enum ManifoldRadioClient {
             issuer: "ed25519:82PCkbYGhiH595pnzwEKVxg-hBZGsURhGzvpRPwYfLQ",
             issuerHandle: "canon.steward",
             modelId: "embeddinggemma-2",
-            subscribers: 356,
-            completionRate: 0.93,
             anchors: [
                 RadioLensAnchor(workId: "mbid:92c48433-431b-52c5-ba0a-02cb4086a048", weight: 1.0, mark: "good"),
                 RadioLensAnchor(workId: "mbid:20462048-c5fa-5ab4-8c39-08baa105ed0a", weight: 0.96, mark: "good"),
@@ -576,7 +571,7 @@ public enum ManifoldRadioClient {
                 RadioLensAnchor(workId: "mbid:ab2c5006-d203-582c-9e3a-04d9726449b5", weight: 0.9, mark: "good"),
                 RadioLensAnchor(workId: "mbid:1b9fd9b7-9ca2-5eb7-bed9-e5e447ecfb9b", weight: 0.88, mark: "good")
             ],
-            signatureValid: true
+            source: .bundled
         )
     ]
 }

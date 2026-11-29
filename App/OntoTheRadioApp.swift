@@ -15,6 +15,16 @@ final class RadioAppDelegate: NSObject, UIApplicationDelegate {
         cfg.delegateClass = RadioSceneDelegate.self
         return cfg
     }
+
+    /// Relay downloads for the watch finished while the app was suspended.
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == WatchLibraryRelay.sessionID else { completionHandler(); return }
+        Task { @MainActor in
+            WatchLibraryRelay.shared.backgroundCompletion = completionHandler
+            WatchLibraryRelay.shared.start(engine: RadioEngine.shared)
+        }
+    }
 }
 
 final class RadioSceneDelegate: NSObject, UIWindowSceneDelegate {
@@ -34,11 +44,30 @@ struct OntoTheRadioApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(RadioAppDelegate.self) private var appDelegate
     #endif
-    @State private var engine = RadioEngine()
+    @State private var engine = RadioEngine.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    #if os(iOS)
+    init() {
+        WatchMirror.shared.start(engine: RadioEngine.shared)
+        WatchLibraryRelay.shared.start(engine: RadioEngine.shared)
+    }
+    #endif
 
     var body: some Scene {
         WindowGroup {
             RadioScreen(engine: engine)
+                .onOpenURL { url in
+                    engine.handleDeepLink(url)
+                }
+                #if os(iOS)
+                // Copy the offline store to the watch so it plays without this phone.
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { WatchMirror.shared.push(); WatchLibraryRelay.shared.pump() }
+                }
+                .onChange(of: engine.offlineTrackCount) { _, _ in WatchMirror.shared.push() }
+                .onChange(of: engine.savedStations.count) { _, _ in WatchMirror.shared.push() }
+                #endif
                 #if os(macOS)
                 .frame(minWidth: 440, idealWidth: 920, minHeight: 580, idealHeight: 680)
                 #endif

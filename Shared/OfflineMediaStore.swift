@@ -1,5 +1,12 @@
 import Foundation
 
+public struct SavedRadioStation: Identifiable, Codable, Equatable, Sendable {
+    public let lens: RadioLens
+    public let tracks: [RadioWork]
+    public let server: String?
+    public var id: String { lens.id }
+}
+
 public struct OfflineCatalogSnapshot: Codable, Sendable {
     public var homeWorks: [RadioWork]
     public var homeStations: [RadioLens]
@@ -115,9 +122,29 @@ public final class OfflineMediaStore: @unchecked Sendable {
         return try? JSONDecoder().decode(OfflineCatalogSnapshot.self, from: data)
     }
 
+    private var stationsURL: URL { rootURL.appendingPathComponent("stations.json") }
+
+    public func loadStations() -> [SavedRadioStation] {
+        lock.lock()
+        defer { lock.unlock() }
+        return readStations()
+    }
+
+    private func readStations() -> [SavedRadioStation] {
+        guard let data = try? Data(contentsOf: stationsURL) else { return [] }
+        return (try? JSONDecoder().decode([SavedRadioStation].self, from: data)) ?? []
+    }
+
+    public func saveStations(_ stations: [SavedRadioStation]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try JSONEncoder().encode(stations).write(to: stationsURL, options: .atomic)
+        excludeFromBackup(stationsURL)
+    }
+
     public func localAudioURL(for work: RadioWork) -> URL? {
         let key = mediaKey(for: work)
-        for ext in ["m4a", "mp3", "flac", "aac", "ogg"] {
+        for ext in ["m4a", "mp3", "flac", "aac", "ogg", "wav"] {
             let cand = audioDir.appendingPathComponent("\(key).\(ext)")
             if fm.isReadableFile(atPath: cand.path) {
                 return cand
@@ -126,8 +153,33 @@ public final class OfflineMediaStore: @unchecked Sendable {
         return nil
     }
 
+    /// Keys with an audio file, from one directory listing reused until the folder changes.
+    /// Checking each song with file-system calls cost the watch seconds of CPU per redraw once
+    /// the whole library was on it (watchdog kill, 29 Nov 2026).
+    private var audioKeyStamp: Date?
+    private var audioKeyCache: Set<String> = []
+    private static let audioExtensions: Set<String> = ["m4a", "mp3", "flac", "aac", "ogg", "wav"]
+
+    public func cachedAudioKeys() -> Set<String> {
+        let stamp = (try? fm.attributesOfItem(atPath: audioDir.path)[.modificationDate]) as? Date
+        lock.lock()
+        defer { lock.unlock() }
+        if let stamp, stamp == audioKeyStamp { return audioKeyCache }
+        let names = (try? fm.contentsOfDirectory(atPath: audioDir.path)) ?? []
+        var keys = Set<String>()
+        for name in names {
+            let url = URL(fileURLWithPath: name)
+            if Self.audioExtensions.contains(url.pathExtension.lowercased()) {
+                keys.insert(url.deletingPathExtension().lastPathComponent)
+            }
+        }
+        audioKeyCache = keys
+        audioKeyStamp = stamp
+        return keys
+    }
+
     public func isAudioCached(_ work: RadioWork) -> Bool {
-        localAudioURL(for: work) != nil
+        cachedAudioKeys().contains(mediaKey(for: work))
     }
 
     public func localArtURL(for work: RadioWork) -> URL? {
@@ -152,7 +204,7 @@ public final class OfflineMediaStore: @unchecked Sendable {
 
     @discardableResult
     public func saveAudio(_ data: Data, for work: RadioWork, ext: String = "m4a") -> URL? {
-        guard !data.isEmpty else { return nil }
+        guard !data.isEmpty, Int64(data.count) <= maxAudioBytes else { return nil }
         lock.lock()
         defer { lock.unlock() }
         ensureDirectories()
@@ -163,8 +215,8 @@ public final class OfflineMediaStore: @unchecked Sendable {
         do {
             try data.write(to: dest, options: .atomic)
             excludeFromBackup(dest)
-            trimAudioIfNeeded()
-            return dest
+            trimAudioIfNeeded(newFile: dest)
+            return fm.fileExists(atPath: dest.path) ? dest : nil
         } catch {
             return nil
         }
@@ -215,10 +267,11 @@ public final class OfflineMediaStore: @unchecked Sendable {
         defer { lock.unlock() }
         try? fm.removeItem(at: audioDir)
         try? fm.removeItem(at: artDir)
+        try? fm.removeItem(at: stationsURL)
         ensureDirectories()
     }
 
-    private func trimAudioIfNeeded() {
+    private func trimAudioIfNeeded(newFile: URL) {
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         guard let urls = try? fm.contentsOfDirectory(at: audioDir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
             return
@@ -233,7 +286,18 @@ public final class OfflineMediaStore: @unchecked Sendable {
             items.append((url, sz, dt))
         }
         guard total > maxAudioBytes else { return }
-        items.sort { $0.date < $1.date }
+        let reserved = Set(readStations().flatMap(\.tracks).map { mediaKey(for: $0) })
+        items.removeAll { reserved.contains($0.url.deletingPathExtension().lastPathComponent) && $0.url != newFile }
+        let evictableBytes = items.filter { $0.url != newFile }.reduce(Int64(0)) { $0 + $1.size }
+        if total - evictableBytes > maxAudioBytes {
+            try? fm.removeItem(at: newFile)
+            return
+        }
+        items.sort {
+            if $0.url == newFile { return false }
+            if $1.url == newFile { return true }
+            return $0.date < $1.date
+        }
         for item in items {
             if total <= maxAudioBytes { break }
             if (try? fm.removeItem(at: item.url)) != nil {

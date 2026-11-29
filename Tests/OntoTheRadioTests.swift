@@ -1,9 +1,15 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import XCTest
 @testable import OntoTheRadio
 
 final class OntoTheRadioTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        setenv("MUSIC_SILENT_QA", "1", 1)
+    }
+
     func testCosineAndLensRankingPrioritizePlayableAnchors() {
         let tracks = ManifoldRadioClient.bundledWorks
         let chamber = ManifoldRadioClient.bundledLenses.first { $0.id == "lens:radio:chamber-focus" }
@@ -401,6 +407,26 @@ final class OntoTheRadioTests: XCTestCase {
         XCTAssertEqual(engine.homeServerStatus, "Local + Manifold CC0")
     }
 
+    func testLensProvenanceSurvivesCacheAndExcludesUnattributedClaims() throws {
+        var lens = try XCTUnwrap(ManifoldRadioClient.bundledLenses.first)
+        XCTAssertNil(lens.signatureValid)
+        XCTAssertEqual(lens.provenanceDescription, "Included with app")
+        lens.source = nil
+        lens.signatureValid = true
+        XCTAssertFalse(lens.hubVerified)
+        XCTAssertEqual(lens.provenanceDescription, "Source unconfirmed")
+        lens.source = .manifold
+        let cached = try JSONDecoder().decode(RadioLens.self, from: JSONEncoder().encode(lens))
+        XCTAssertTrue(cached.hubVerified)
+        lens.signatureValid = nil
+        XCTAssertFalse(lens.hubVerified)
+        lens.id = "home-station:legacy"
+        lens.signatureValid = true
+        lens.source = nil
+        XCTAssertFalse(lens.hubVerified)
+        XCTAssertEqual(lens.provenanceDescription, "Home server")
+    }
+
     func testResolveDefaultHomeServerValidation() {
         XCTAssertEqual(RadioEngine.resolveDefaultHomeServer("https://radio.example.com:8447/"), "https://radio.example.com:8447")
         XCTAssertEqual(RadioEngine.resolveDefaultHomeServer("  http://localhost:8787  "), "http://localhost:8787")
@@ -459,6 +485,10 @@ final class OntoTheRadioTests: XCTestCase {
         XCTAssertEqual(engine.homeWorks.count, 1)
         XCTAssertEqual(engine.currentWork?.workId, "home:abc123")
         XCTAssertEqual(engine.selectedLensID, "home-station:dance")
+        let station = try XCTUnwrap(engine.homeStations.first)
+        XCTAssertNil(station.signatureValid)
+        XCTAssertNil(station.completionRate)
+        XCTAssertNil(station.subscribers)
         XCTAssertTrue(engine.glancebarAvailable)
         XCTAssertEqual(engine.glancebarRawTitle, "Blue Monday")
 
@@ -600,13 +630,16 @@ final class OntoTheRadioTests: XCTestCase {
         cfg.protocolClasses = [MockGlancebarURLProtocol.self]
         let session = URLSession(configuration: cfg)
 
-        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x01, 0x02, 0x03])
+        let fakePNG = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }
         var requestedAudioQueries: [String] = []
         MockGlancebarURLProtocol.handler = { req in
             let url = try XCTUnwrap(req.url)
             if url.path.hasPrefix("/api/audio/") {
                 requestedAudioQueries.append(url.query ?? "")
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(repeating: 0xAB, count: 2048))
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "audio/wav"])!, silentWave(seconds: 1))
             }
             if url.path.hasPrefix("/api/art/") {
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, fakePNG)
@@ -661,7 +694,7 @@ final class OntoTheRadioTests: XCTestCase {
             lenses: ManifoldRadioClient.bundledLenses,
             contributors: []
         ))
-        let audioFile = store.saveAudio(Data(repeating: 0xCD, count: 1024), for: wCached, ext: "m4a")
+        let audioFile = store.saveAudio(silentWave(seconds: 1), for: wCached, ext: "wav")
         XCTAssertNotNil(audioFile)
         XCTAssertNotNil(store.saveArt(fakePNG, for: "off01"))
 
@@ -675,7 +708,7 @@ final class OntoTheRadioTests: XCTestCase {
 
         engine.isOffline = true
         XCTAssertEqual(engine.homeQuickPicks.first?.workId, "home:off01")
-        XCTAssertEqual(engine.playableQueue.first?.work.workId, "home:off01")
+        XCTAssertEqual(engine.playableQueue.map(\.work.workId), ["home:off01"])
         XCTAssertEqual(engine.offlineWorks.map(\.workId), ["home:off01"])
 
         engine.isOffline = false
@@ -712,6 +745,225 @@ final class OntoTheRadioTests: XCTestCase {
                 to: "/tmp/ontotheradio-b9-library-\(tag).png"
             )
         }
+    }
+
+    @MainActor
+    func testSavedStationDecodesOfflineAdvancesAndRetriesInStationOrder() async throws {
+        let suiteID = "otr.station.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteID))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suiteID)
+        defer {
+            defaults.removePersistentDomain(forName: suiteID)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = OfflineMediaStore(rootURL: root)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockGlancebarURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let url = "https://fixture.example"
+        defaults.set(url, forKey: "otr.homeServerURL")
+        let station = RadioLens(id: "home-station:flight", domain: "radio", name: "Flight mix", summary: "", issuer: "home", issuerHandle: "home", modelId: "", anchors: [])
+        var requestedAudio: [String] = []
+        var queueRequests = 0
+        var missing = true
+        var offline = false
+        MockGlancebarURLProtocol.handler = { req in
+            let endpoint = try XCTUnwrap(req.url)
+            guard endpoint.host == "fixture.example" else { throw URLError(.notConnectedToInternet) }
+            XCTAssertFalse(offline, "Saved station made a network request")
+            switch endpoint.path {
+            case "/api/queue":
+                queueRequests += 1
+                let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Self.requestBodyData(req)) as? [String: Any])
+                XCTAssertEqual(payload["mood"] as? String, "station:flight")
+                let picks = ["start", "middle", "end"].map { ["s": $0, "a": "Fixture", "t": $0] }
+                return (HTTPURLResponse(url: endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)!, try JSONSerialization.data(withJSONObject: ["picks": picks]))
+            default:
+                let id = endpoint.lastPathComponent
+                requestedAudio.append(id)
+                let code = id == "middle" && missing ? 503 : 200
+                let bytes = silentWave(seconds: id == "start" ? 1 : 30)
+                return (HTTPURLResponse(url: endpoint, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": "audio/wav"])!, bytes)
+            }
+        }
+        defer { MockGlancebarURLProtocol.handler = nil }
+        let initial = RadioEngine(defaults: defaults, homeSession: session, offlineStore: store)
+        XCTAssertTrue(initial.player.isMuted)
+        initial.homeStations = [station]
+        initial.selectedLensID = station.id
+        await initial.saveStation(station)
+        let pack = try XCTUnwrap(initial.availableSavedStations.first)
+        XCTAssertEqual(pack.tracks.map(\.title), ["start", "middle", "end"])
+        XCTAssertEqual(initial.stationSummary(pack).count, 2)
+        XCTAssertEqual(RadioEngine(defaults: defaults, homeSession: session, offlineStore: store).playableQueue.map(\.work.title), ["start", "end"])
+        initial.isOffline = true
+        initial.playSavedStation(pack)
+        XCTAssertEqual(initial.playableQueue.map(\.work.title), ["start", "end"])
+        XCTAssertEqual(initial.homeQuickPicks.map(\.title), ["start", "end"])
+        for title in ["end", "start", "end"] {
+            initial.skipNext()
+            XCTAssertEqual(initial.currentWork?.title, title)
+            XCTAssertTrue((initial.player.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true)
+        }
+        initial.togglePlay()
+        initial.isOffline = false
+        missing = false
+        await initial.saveStation(station)
+        initial.isOffline = true
+        initial.activeTab = .library
+        for style: UIUserInterfaceStyle in [.light, .dark] {
+            let scheme: ColorScheme = style == .light ? .light : .dark
+            let tag = style == .light ? "light" : "dark"
+            try renderPNG(view: RadioScreen(engine: initial, libraryFilter: .offline).environment(\.colorScheme, scheme),
+                          style: style, size: CGSize(width: 390, height: 844), to: "/tmp/ontotheradio-saved-station-\(tag).png")
+            try renderPNG(view: RadioScreen(engine: initial, libraryFilter: .offline).environment(\.colorScheme, scheme),
+                          style: style, size: CGSize(width: 1280, height: 720), to: "/tmp/ontotheradio-saved-station-wide-\(tag).png")
+        }
+        XCTAssertEqual(queueRequests, 1)
+        XCTAssertEqual(requestedAudio, ["start", "middle", "end", "middle"])
+        XCTAssertEqual(initial.stationSummary(pack).count, 3)
+        initial.playSavedStation(pack)
+        initial.player.pause()
+        offline = true
+        let restored = RadioEngine(defaults: defaults, homeSession: session, offlineStore: OfflineMediaStore(rootURL: root))
+        restored.isOffline = true
+        XCTAssertEqual(restored.activeLens?.name, "Flight mix")
+        XCTAssertEqual(restored.playableQueue.map(\.work.title), ["start", "middle", "end"])
+        #if targetEnvironment(simulator)
+        // Decode without a hardware audio clock. Exercise the real transport and its end
+        // handler together once the decoder has reached EOF, so device I/O cannot race it.
+        restored.play(try XCTUnwrap(restored.currentWork), autoStart: false)
+        let firstItem = try XCTUnwrap(restored.player.currentItem)
+        let firstFrames = try await decodeToEnd(firstItem)
+        XCTAssertEqual(firstFrames, 8_000)
+        XCTAssertEqual(restored.currentWork?.title, "start")
+        restored.togglePlay()
+        XCTAssertTrue(restored.player.currentItem === firstItem)
+        restored.playbackDidEnd(firstItem)
+        XCTAssertEqual(restored.currentWork?.title, "middle")
+        // Pause the real player while independently decoding the second recording.
+        // Otherwise both decoders can finish it during slow simulator runs.
+        restored.togglePlay()
+        XCTAssertFalse(restored.isPlaying)
+        let middleItem = try XCTUnwrap(restored.player.currentItem)
+        let middleFrames = try await decodeToEnd(middleItem)
+        XCTAssertEqual(middleFrames, 240_000)
+        #else
+        restored.togglePlay()
+        for _ in 0..<120 {
+            if restored.currentWork?.title == "middle" && restored.player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(restored.currentWork?.title, "middle", "The first decoded recording must advance on its real end callback")
+        XCTAssertGreaterThan(restored.player.currentTime().seconds, 0.05)
+        #endif
+        restored.skipNext()
+        XCTAssertEqual(restored.currentWork?.title, "end")
+        XCTAssertTrue((restored.player.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true)
+        restored.player.pause()
+        restored.controlGlancebar = true
+        restored.glancebarAvailable = true
+        restored.play(pack.tracks[0])
+        XCTAssertTrue(restored.isControllingGlancebar)
+        let request = try XCTUnwrap(restored.pendingLocalPlayback)
+        XCTAssertEqual(request.title, "start")
+        XCTAssertEqual(restored.currentWork?.title, "end")
+        restored.confirmLocalPlayback(request)
+        XCTAssertFalse(restored.controlGlancebar)
+        XCTAssertEqual(restored.currentWork?.title, "start")
+        restored.player.pause()
+    }
+
+    @MainActor
+    func testMacTransportStaysRemoteWhenStatusIsUnavailable() async throws {
+        let suite = "otr.destination.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+            MockGlancebarURLProtocol.handler = nil
+        }
+        defaults.set("https://fixture.example", forKey: "otr.homeServerURL")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockGlancebarURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let engine = RadioEngine(defaults: defaults, homeSession: session, offlineStore: OfflineMediaStore(rootURL: dir))
+        let commands = ["toggle", "next", "prev", "like", "dislike"]
+        let replies = Dictionary(uniqueKeysWithValues: commands.map { ($0, expectation(description: $0)) })
+        MockGlancebarURLProtocol.handler = { req in
+            let url = try XCTUnwrap(req.url)
+            guard url.host == "fixture.example" else { throw URLError(.notConnectedToInternet) }
+            XCTAssertEqual(url.path, "/api/glancebar/cmd")
+            let body = try JSONDecoder().decode([String: String].self, from: Self.requestBodyData(req))
+            let reply = try XCTUnwrap(body["cmd"].flatMap { replies[$0] })
+            reply.fulfill()
+            return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let before = engine.currentWork
+        engine.controlGlancebar = true
+        engine.togglePlay()
+        engine.skipNext()
+        engine.skipPrevious()
+        engine.toggleGlancebarLike()
+        engine.dislikeGlancebarTrack()
+        engine.seek(to: 23)
+        await fulfillment(of: Array(replies.values), timeout: 5)
+        XCTAssertTrue(engine.controlGlancebar)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertNil(engine.player.currentItem)
+        XCTAssertEqual(engine.currentWork?.workId, before?.workId)
+        XCTAssertEqual(engine.elapsedSec, 0)
+    }
+
+    @MainActor
+    func testFailedOfflineStationStopsAndClearRemovesPack() async throws {
+        let suite = "otr.failed.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let store = OfflineMediaStore(rootURL: dir, maxAudioBytes: 128)
+        let tracks = (1...2).map { RadioWork(workId: "broken\($0)", title: "Broken \($0)", creator: "Fixture", year: 2026, kind: "audio", summary: "", streamUrl: "https://example.invalid/file") }
+        let lens = try XCTUnwrap(ManifoldRadioClient.bundledLenses.first)
+        let pack = SavedRadioStation(lens: lens, tracks: tracks, server: nil)
+        try store.saveStations([pack])
+        for track in tracks { XCTAssertNotNil(store.saveAudio(Data(repeating: 0x33, count: 48), for: track)) }
+        var spare = tracks[0]
+        spare.workId = "spare"
+        XCTAssertNotNil(store.saveAudio(Data(repeating: 0, count: 16), for: spare))
+        var incidental = tracks[0]
+        incidental.workId = "another"
+        XCTAssertNil(store.saveAudio(Data(repeating: 0x45, count: 80), for: incidental))
+        XCTAssertTrue(store.isAudioCached(spare))
+        let engine = RadioEngine(defaults: defaults, offlineStore: store)
+        engine.playSavedStation(pack)
+        for _ in 0..<100 {
+            if !engine.isPlaying { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(engine.currentWork?.workId, tracks.last?.workId)
+        engine.clearOfflineCache()
+        XCTAssertTrue(store.loadStations().isEmpty)
+        XCTAssertNil(engine.savedStationID)
+    }
+
+    private func decodeToEnd(_ item: AVPlayerItem) async throws -> Int {
+        let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(tracks.first)
+        let reader = try AVAssetReader(asset: item.asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var frames = 0
+        while let sample = output.copyNextSampleBuffer() {
+            frames += CMSampleBufferGetNumSamples(sample)
+        }
+        XCTAssertEqual(reader.status, .completed, reader.error?.localizedDescription ?? "Decoder did not reach EOF")
+        return frames
     }
 
     private static func requestBodyData(_ req: URLRequest) -> Data {

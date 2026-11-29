@@ -178,6 +178,10 @@ public struct RadioLensAnchor: Codable, Equatable, Sendable {
     }
 }
 
+public enum RadioLensSource: String, Codable, Sendable {
+    case bundled, manifold, home
+}
+
 public struct RadioLens: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var domain: String
@@ -190,8 +194,23 @@ public struct RadioLens: Identifiable, Codable, Equatable, Sendable {
     public var completionRate: Double?
     public var anchors: [RadioLensAnchor]
     public var signatureValid: Bool?
+    public var source: RadioLensSource?
     public var colorHex: String?
     public var artUrl: String?
+
+    public var isHomeStation: Bool { source == .home || id.hasPrefix("home-station:") }
+    public var hubVerified: Bool { !isHomeStation && source == .manifold && signatureValid == true }
+
+    public var provenanceDescription: String {
+        if isHomeStation { return "Home server" }
+        switch source {
+        case .bundled: return "Included with app"
+        case .manifold:
+            if hubVerified { return "Hub verified · Ed25519" }
+            return signatureValid == false ? "Hub reports invalid signature" : "Hub · unverified"
+        case .none, .home: return "Source unconfirmed"
+        }
+    }
 
     public init(
         id: String,
@@ -205,6 +224,7 @@ public struct RadioLens: Identifiable, Codable, Equatable, Sendable {
         completionRate: Double? = nil,
         anchors: [RadioLensAnchor],
         signatureValid: Bool? = nil,
+        source: RadioLensSource? = nil,
         colorHex: String? = nil,
         artUrl: String? = nil
     ) {
@@ -219,6 +239,7 @@ public struct RadioLens: Identifiable, Codable, Equatable, Sendable {
         self.completionRate = completionRate
         self.anchors = anchors
         self.signatureValid = signatureValid
+        self.source = source
         self.colorHex = colorHex
         self.artUrl = artUrl
     }

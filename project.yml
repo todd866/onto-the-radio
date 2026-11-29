@@ -4,6 +4,7 @@ options:
     iOS: "18.0"
     macOS: "15.0"
     tvOS: "18.0"
+    watchOS: "11.0"
   createIntermediateGroups: true
 settings:
   base:
@@ -11,7 +12,7 @@ settings:
     DEVELOPMENT_TEAM: U87MQBZKJ5
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "9"
+    CURRENT_PROJECT_VERSION: "24"
 targets:
   OntoTheRadio:
     type: application
@@ -21,9 +22,13 @@ targets:
       Release: Config/Base.xcconfig
     sources:
       - path: App/OntoTheRadioApp.swift
+      - path: App/RadioIntents.swift
       - path: App/Assets.xcassets
       - path: App/PrivacyInfo.xcprivacy
       - path: Shared
+    dependencies:
+      - target: OntoTheRadioWatch
+      - target: OntoTheRadioControls
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.iantodd.ontotheradio
@@ -36,7 +41,28 @@ targets:
     scheme:
       testTargets:
         - OntoTheRadioTests
+        - OntoTheRadioUITests
       storeKitConfiguration: OntoRadio.storekit
+  OntoTheRadioControls:
+    type: app-extension
+    platform: iOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    sources:
+      - path: Controls
+      - path: App/RadioIntents.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.iantodd.ontotheradio.controls
+        PRODUCT_NAME: OntoTheRadioControls
+        INFOPLIST_FILE: Controls/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) ONTO_CONTROLS_EXTENSION"
   OntoTheRadioMac:
     type: application
     platform: macOS
@@ -77,11 +103,68 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
         TARGETED_DEVICE_FAMILY: "3"
         TVOS_DEPLOYMENT_TARGET: "18.0"
+  OntoTheRadioWatch:
+    type: application
+    platform: watchOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    sources:
+      - path: Watch
+      - path: App/RadioIntents.swift
+      - path: App/PrivacyInfo.xcprivacy
+      - path: Shared
+        excludes:
+          - RadioScreen.swift
+      - path: WatchWidget/ComplicationSnapshot.swift
+      - path: WatchWidget/ComplicationViews.swift
+    dependencies:
+      - target: OntoTheRadioWatchWidget
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: Watch/OntoTheRadioWatch.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: com.iantodd.ontotheradio.watchkitapp
+        PRODUCT_NAME: OntoTheRadioWatch
+        INFOPLIST_FILE: Watch/Info-watchOS.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "4"
+        WATCHOS_DEPLOYMENT_TARGET: "11.0"
+        SKIP_INSTALL: YES
+  OntoTheRadioWatchWidget:
+    type: app-extension
+    platform: watchOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    sources:
+      - path: WatchWidget
+        excludes:
+          - "*.entitlements"
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: 1
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: WatchWidget/OntoTheRadioWatchWidget.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: com.iantodd.ontotheradio.watchkitapp.widget
+        PRODUCT_NAME: OntoTheRadioWatchWidget
+        INFOPLIST_FILE: WatchWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "4"
+        WATCHOS_DEPLOYMENT_TARGET: "11.0"
+        SKIP_INSTALL: YES
   OntoTheRadioTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: Tests
+      - path: TestSupport
     dependencies:
       - target: OntoTheRadio
     settings:
@@ -90,24 +173,47 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OntoTheRadio.app/OntoTheRadio"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  OntoTheRadioUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+      - path: TestSupport
+    dependencies:
+      - target: OntoTheRadio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.iantodd.ontotheradio.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: OntoTheRadio
 schemes:
   OntoTheRadio:
     build:
       targets:
         OntoTheRadio: all
         OntoTheRadioTests: [test]
+        OntoTheRadioUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - OntoTheRadioTests
+        - OntoTheRadioUITests
     archive:
       config: Release
   OntoTheRadioMac:
     build:
       targets:
         OntoTheRadioMac: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  OntoTheRadioWatch:
+    build:
+      targets:
+        OntoTheRadioWatch: all
     run:
       config: Debug
     archive:

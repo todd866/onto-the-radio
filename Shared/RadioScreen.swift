@@ -16,8 +16,9 @@ public struct RadioScreen: View {
     @State private var libraryFilter: LibraryFilter = .all
     @Environment(\.colorScheme) private var scheme
 
-    public init(engine: RadioEngine) {
+    public init(engine: RadioEngine, libraryFilter: LibraryFilter = .all) {
         self.engine = engine
+        _libraryFilter = State(initialValue: libraryFilter)
     }
 
     private var pal: RadioPalette {
@@ -63,6 +64,7 @@ public struct RadioScreen: View {
             }
             .tint(pal.signal)
         }
+        .modifier(LocalPlaybackPrompt(engine: engine, active: !engine.showNowPlaying))
         .sheet(isPresented: $engine.showSettings, onDismiss: {
             engine.saveSettings()
             Task { await engine.syncFromManifold() }
@@ -186,7 +188,7 @@ public struct RadioScreen: View {
 
                 Spacer(minLength: 0)
 
-                if engine.glancebarAvailable {
+                if engine.glancebarAvailable || engine.controlGlancebar {
                     let macActive = engine.controlGlancebar
                     Button {
                         engine.toggleGlancebarControl()
@@ -324,28 +326,31 @@ public struct RadioScreen: View {
                         HStack(alignment: .top, spacing: 14) {
                             ForEach(stations) { lens in
                                 let active = engine.activeLens?.id == lens.id
-                                Button {
-                                    engine.selectLens(lens)
-                                    engine.showNowPlaying = true
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 7) {
-                                        RadioCoverArt(
-                                            seed: lens.id,
-                                            colorOverride: lens.colorHex,
-                                            artURL: lens.artUrl.flatMap(URL.init(string:)),
-                                            stationTitle: lens.name,
-                                            size: stationSize,
-                                            isActive: active
-                                        )
-                                        Text(stationSubtitle(lens))
-                                            .font(.system(size: 12.5))
-                                            .foregroundStyle(active ? pal.signal : pal.ink2)
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.85)
-                                            .frame(width: stationSize, alignment: .leading)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Button {
+                                        engine.selectLens(lens)
+                                        engine.showNowPlaying = true
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 7) {
+                                            RadioCoverArt(
+                                                seed: lens.id,
+                                                colorOverride: lens.colorHex,
+                                                artURL: lens.artUrl.flatMap(URL.init(string:)),
+                                                stationTitle: lens.name,
+                                                size: stationSize,
+                                                isActive: active
+                                            )
+                                            Text(stationSubtitle(lens))
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(active ? pal.signal : pal.ink2)
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.85)
+                                                .frame(width: stationSize, alignment: .leading)
+                                        }
                                     }
+                                    .buttonStyle(.plain)
+                                    stationDownloadButton(lens)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -356,6 +361,42 @@ public struct RadioScreen: View {
             .padding(.bottom, 14)
         }
         .scrollBounceBehavior(.basedOnSize)
+    }
+
+    @ViewBuilder
+    private func stationDownloadButton(_ lens: RadioLens) -> some View {
+        let pack = engine.availableSavedStations.first { $0.id == lens.id }
+        let summary = pack.map { engine.stationSummary($0) }
+        let saving = engine.savingStationID == lens.id
+        let status = summary.flatMap { count, bytes in
+            pack.map { "\(count)/\($0.tracks.count) · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))" }
+        }
+        if let pack, let summary, let status, summary.count == pack.tracks.count {
+            Label(status, systemImage: "checkmark.circle")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(pal.ink2)
+                .accessibilityLabel("\(lens.name), \(summary.count) tracks downloaded")
+                .accessibilityValue(ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file))
+        } else {
+            Button {
+                Task { await engine.saveStation(lens) }
+            } label: {
+                if let pack, let summary, let status {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label(status, systemImage: "arrow.down.circle")
+                        if !saving { Text("Retry \(pack.tracks.count - summary.count) missing") }
+                    }
+                } else {
+                    Label(saving ? "Saving…" : "Save station", systemImage: "arrow.down.circle")
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(pal.signal)
+            .buttonStyle(.plain)
+            .disabled(engine.offlineSyncProgress != nil)
+            .accessibilityLabel("\(pack == nil ? "Save" : "Retry download for") \(lens.name)")
+            .accessibilityValue(pack.map { "\(summary?.count ?? 0) of \($0.tracks.count) downloaded" } ?? "")
+        }
     }
 
     private func visualWorkShelf(title: String, tag: String, works: [RadioWork], cardSize: CGFloat) -> some View {
@@ -447,12 +488,15 @@ public struct RadioScreen: View {
         }
     }
 
-    private func trackRow(_ work: RadioWork, showPoolPill: Bool = false) -> some View {
+    private func trackRow(_ work: RadioWork, showPoolPill: Bool = false, offlineLibrary: Bool = false) -> some View {
         let isCurrent = engine.currentWork?.workId == work.workId
+        func selectTrack() {
+            if offlineLibrary { engine.playFromOfflineLibrary(work) } else { engine.play(work) }
+        }
         return HStack(spacing: 12) {
             Button {
                 if work.isPlayable {
-                    engine.play(work, autoStart: true)
+                    selectTrack()
                     engine.showNowPlaying = true
                 } else {
                     engine.currentWork = work
@@ -502,7 +546,7 @@ public struct RadioScreen: View {
                 Menu {
                     if work.isPlayable {
                         Button("Play now", systemImage: "play.fill") {
-                            engine.play(work, autoStart: true)
+                            selectTrack()
                         }
                         Button("Play next", systemImage: "text.insert") {
                             engine.queueNext(work)
@@ -587,7 +631,7 @@ public struct RadioScreen: View {
     private var libraryBody: some View {
         let items: [RadioWork] = switch libraryFilter {
         case .all:
-            engine.playableQueue.map(\.work)
+            engine.catalogPlayable.map(\.work)
         case .offline:
             engine.offlineWorks
         case .liked:
@@ -597,6 +641,7 @@ public struct RadioScreen: View {
         case .pool:
             engine.discoveryWorks.map(\.work)
         }
+        let availableOffline = libraryFilter == .offline ? items.count : engine.offlineWorks.count
 
         return ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
@@ -643,7 +688,7 @@ public struct RadioScreen: View {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.system(size: 12))
                                     .foregroundStyle(engine.isOffline ? pal.signal : pal.ink2)
-                                Text("\(engine.offlineTrackCount) offline")
+                                Text("\(availableOffline) offline")
                             }
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(pal.ink)
@@ -655,6 +700,7 @@ public struct RadioScreen: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(availableOffline) offline")
                     }
                     .padding(.horizontal, 16)
                 }
@@ -683,6 +729,21 @@ public struct RadioScreen: View {
                     .padding(.horizontal, 16)
                 }
 
+                if libraryFilter == .offline {
+                    ForEach(engine.availableSavedStations) { station in
+                        HStack {
+                            Button {
+                                engine.playSavedStation(station)
+                            } label: {
+                                Label(station.lens.name, systemImage: "play.circle")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            stationDownloadButton(station.lens)
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
                 if items.isEmpty {
                     Text(libraryEmptyMessage)
                         .font(.system(size: 14))
@@ -692,7 +753,7 @@ public struct RadioScreen: View {
                 } else {
                     LazyVStack(spacing: 4) {
                         ForEach(items) { work in
-                            trackRow(work, showPoolPill: libraryFilter == .pool)
+                            trackRow(work, showPoolPill: libraryFilter == .pool, offlineLibrary: libraryFilter == .offline)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -836,6 +897,7 @@ public struct RadioScreen: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Open now playing")
+                .accessibilityValue(isMac ? engine.glancebarRawTitle : (cur?.title ?? ""))
 
                 HStack(spacing: 2) {
                     if isMac {
@@ -904,6 +966,23 @@ public struct RadioScreen: View {
     }
 }
 
+private struct LocalPlaybackPrompt: ViewModifier {
+    @Bindable var engine: RadioEngine
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content.alert("Play on this device?", isPresented: Binding(
+            get: { active && engine.pendingLocalPlayback != nil },
+            set: { if !$0 && active { engine.pendingLocalPlayback = nil } }
+        ), presenting: engine.pendingLocalPlayback) { request in
+            Button("Play locally") { engine.confirmLocalPlayback(request) }
+            Button("Keep Mac", role: .cancel) { }
+        } message: { request in
+            Text("Local playback is available for “\(request.title)”.")
+        }
+    }
+}
+
 // MARK: - Hero Artwork Now Playing
 
 public struct NowPlayingView: View {
@@ -962,6 +1041,7 @@ public struct NowPlayingView: View {
             }
         }
         .tint(pal.signal)
+        .modifier(LocalPlaybackPrompt(engine: engine, active: !engine.showNowPlayingDrawer))
         .sheet(isPresented: $engine.showNowPlayingDrawer) {
             NavigationStack {
                 drawerPanelContent
@@ -977,6 +1057,7 @@ public struct NowPlayingView: View {
                     }
             }
             .tint(pal.signal)
+            .modifier(LocalPlaybackPrompt(engine: engine, active: true))
             #if !os(tvOS)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -1733,16 +1814,18 @@ public struct NowPlayingView: View {
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundStyle(pal.ink)
                             Spacer()
-                            Label(
-                                lens.signatureValid == false ? "Unverified" : "Ed25519 verified",
-                                systemImage: lens.signatureValid == false ? "exclamationmark.triangle.fill" : "checkmark.seal.fill"
-                            )
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(lens.signatureValid == false ? pal.bad : pal.good)
+                            Label(lens.provenanceDescription, systemImage: lens.isHomeStation ? "house" : lens.hubVerified ? "checkmark.seal.fill" : "info.circle")
+                                .foregroundStyle(lens.hubVerified ? pal.good : pal.ink2)
                         }
-                        factRow("Curator", value: "@\(lens.issuerHandle)")
-                        factRow("Space", value: lens.modelId)
-                        factRow("Anchors", value: "\(lens.anchors.count) works")
+                        if !lens.isHomeStation {
+                            factRow("Curator", value: "@\(lens.issuerHandle)")
+                            factRow("Space", value: lens.modelId)
+                            factRow("Anchors", value: "\(lens.anchors.count) works")
+                        }
+                        if !lens.isHomeStation && lens.source == .manifold,
+                           let completion = lens.completionRate, (0...1).contains(completion) {
+                            factRow("Completion", value: completion.formatted(.percent.precision(.fractionLength(0))))
+                        }
                         Text(lens.summary)
                             .font(.system(size: 13))
                             .foregroundStyle(pal.ink2)
@@ -1860,7 +1943,7 @@ struct RadioSettingsSheet: View {
                     Text(engine.homeServerStatus)
                         .font(.caption.monospaced())
                         .foregroundStyle(engine.homeServerConnected ? pal.good : .secondary)
-                    if engine.glancebarAvailable {
+                    if engine.glancebarAvailable || engine.controlGlancebar {
                         Label("Glancebar remote ready", systemImage: "desktopcomputer")
                             .font(.caption.monospaced())
                             .foregroundStyle(pal.signal)

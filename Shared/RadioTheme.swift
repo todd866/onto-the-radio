@@ -408,7 +408,10 @@ private struct CookieArtworkImage: View {
     @State private var loadedImage: Image?
 
     var body: some View {
-        Group {
+        // A real (clear) placeholder, not an empty Group: SwiftUI never runs `.task` on a view
+        // with no content, so the art was never loaded and only the generated cover showed.
+        ZStack {
+            Color.clear
             if let loadedImage {
                 loadedImage
                     .resizable()
@@ -661,7 +664,7 @@ public struct RecoverableTitle: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.plain)
-        #if os(tvOS)
+        #if os(tvOS) || os(watchOS)
         .sheet(isPresented: $showFull) {
             Text(text)
                 .font(.body)

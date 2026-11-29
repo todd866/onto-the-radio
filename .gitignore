@@ -5,3 +5,6 @@ DerivedData/
 shots/
 __pycache__/
 *.pyc
+design/icon/render-*.png
+design/icon/render-*.jpg
+design/icon/sheet.png

@@ -3,6 +3,11 @@ import Foundation
 import MediaPlayer
 import Network
 import Observation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 public enum RadioRootTab: String, CaseIterable, Identifiable {
     case home = "Home"
@@ -48,9 +53,31 @@ public enum RadioQuickActionRouter {
     }
 }
 
+public enum LocalPlaybackRequest {
+    case track(RadioWork)
+    case offlineTrack(RadioWork)
+    case station(SavedRadioStation)
+
+    public var title: String {
+        switch self {
+        case .track(let work), .offlineTrack(let work): return work.title
+        case .station(let station): return station.lens.name
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class RadioEngine {
+    public static let shared = RadioEngine()
+
+    public struct DrivePlaybackResult: Sendable {
+        public let stationName: String
+        public let trackTitle: String
+        public let trackArtist: String
+        public let started: Bool
+    }
+
     public var hubURL: String
     public var homeServerURL: String
     public var contributorIssuer: String
@@ -58,6 +85,10 @@ public final class RadioEngine {
     public var works: [RadioWork] = ManifoldRadioClient.bundledWorks
     public var homeWorks: [RadioWork] = []
     public var localWorks: [RadioWork] = []
+    /// The whole home library the phone relays to the watch (watchlib.json); empty elsewhere.
+    public var libraryWorks: [RadioWork] = []
+    /// Name shown instead of the station while a generated mix plays (e.g. "Workout mix").
+    public var mixName: String?
     public var lenses: [RadioLens] = ManifoldRadioClient.bundledLenses
     public var homeStations: [RadioLens] = []
     public var contributors: [ContributorReputation] = []
@@ -101,6 +132,7 @@ public final class RadioEngine {
     public var aiFittedTitles: [String: String] = [:]
     public var appleMusicCache: [String: AppleMusicLookupResult] = [:]
     public var isOffline: Bool = false
+    private var isExpensiveNetwork: Bool = false
     public var offlineTrackCount: Int = 0
     public var offlineBytes: Int64 = 0
     public var offlineSyncProgress: Double? = nil
@@ -108,6 +140,34 @@ public final class RadioEngine {
 
     public let cloudPass = CloudPassStore()
     public let offlineStore: OfflineMediaStore
+
+    public private(set) var savedStations: [SavedRadioStation] = []
+    public private(set) var savedStationID: String? {
+        didSet { defaults.set(savedStationID, forKey: "otr.playingSavedStation") }
+    }
+    public private(set) var savingStationID: String?
+    public var pendingLocalPlayback: LocalPlaybackRequest?
+    private var cacheGeneration = 0
+    private var selectionGeneration = 0
+    private var playingOfflineLibrary = false
+    private var stationOrder: [RadioWork] = []
+
+    public var availableSavedStations: [SavedRadioStation] {
+        #if os(watchOS)
+        // The watch's stations are a copy of the phone's, saved against a server the watch
+        // cannot reach itself; every one it holds is its own to play.
+        return savedStations
+        #else
+        let server = RadioKeychain.normalizedServer(homeServerURL)
+        let home = savedStations.filter { $0.server == server }
+        let homeIDs = Set(home.map(\.id))
+        return home + savedStations.filter { $0.server == nil && !homeIDs.contains($0.id) }
+        #endif
+    }
+
+    private var playingSavedStation: SavedRadioStation? {
+        availableSavedStations.first { $0.id == savedStationID }
+    }
 
     private static let homeServerDisconnectedKey = "otr.homeServerDisconnected"
 
@@ -136,11 +196,15 @@ public final class RadioEngine {
     let player = AVPlayer()
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var failureObserver: NSObjectProtocol?
     @ObservationIgnored private var itemStatusObs: NSKeyValueObservation?
     @ObservationIgnored private var glancebarPollTask: Task<Void, Never>?
     @ObservationIgnored private var consecutiveFailures: Int = 0
     @ObservationIgnored private var inFlightFitKeys: Set<String> = []
-    @ObservationIgnored private var inFlightCacheIDs: Set<String> = []
+    @ObservationIgnored private var cacheTasks: [String: Task<Bool, Never>] = [:]
+    @ObservationIgnored private var nowPlayingArt: (id: String, art: MPMediaItemArtwork)?
+    @ObservationIgnored private var artFetchID: String?
+    @ObservationIgnored private var stationSummaries: [String: (count: Int, bytes: Int64)] = [:]
     @ObservationIgnored private var networkMonitor: NWPathMonitor?
     private let silentQA: Bool
 
@@ -199,9 +263,15 @@ public final class RadioEngine {
                 self.homeServerStatus = "Offline ready · \(snap.homeWorks.count) catalog"
             }
         }
+        savedStations = offlineStore.loadStations()
+        if let id = defaults.string(forKey: "otr.playingSavedStation"),
+           availableSavedStations.contains(where: { $0.id == id }) {
+            savedStationID = id
+            selectedLensID = id
+        }
         refreshOfflineStats()
 
-        self.currentWork = playableQueue.first?.work ?? rankedQueue.first?.work ?? works.first
+        self.currentWork = playableQueue.first?.work ?? (savedStationID == nil ? works.first : nil)
         if let dur = currentWork?.durationSec {
             self.durationSec = Double(dur)
         }
@@ -213,7 +283,9 @@ public final class RadioEngine {
     }
 
     public var allLenses: [RadioLens] {
-        homeStations + lenses
+        let live = homeStations + lenses
+        let ids = Set(live.map(\.id))
+        return live + availableSavedStations.map(\.lens).filter { !ids.contains($0.id) }
     }
 
     public var activeLens: RadioLens? {
@@ -223,7 +295,7 @@ public final class RadioEngine {
     public var allWorks: [RadioWork] {
         var seen = Set<String>()
         var combined: [RadioWork] = []
-        for w in localWorks + homeWorks + works {
+        for w in localWorks + homeWorks + works + availableSavedStations.flatMap(\.tracks) + libraryWorks {
             if seen.insert(w.workId).inserted {
                 var resolved = w
                 if let am = appleMusicCache[w.workId] {
@@ -271,13 +343,21 @@ public final class RadioEngine {
     }
 
     public func isOfflinePlayable(_ work: RadioWork) -> Bool {
-        work.localBookmark != nil || offlineStore.isAudioCached(work)
+        if work.localBookmark != nil {
+            guard let url = resolvePlaybackURL(for: work) else { return false }
+            defer { url.stopAccessingSecurityScopedResource() }
+            return FileManager.default.isReadableFile(atPath: url.path)
+        }
+        return offlineStore.isAudioCached(work)
     }
 
     public var offlineWorks: [RadioWork] {
+        // File writes become visible to views when the store's byte/count snapshot updates.
+        _ = offlineTrackCount
+        _ = offlineBytes
         var seen = Set<String>()
         var result: [RadioWork] = []
-        for w in localWorks + homeWorks + works where seen.insert(w.workId).inserted {
+        for w in localWorks + homeWorks + works + availableSavedStations.flatMap(\.tracks) + libraryWorks where seen.insert(w.workId).inserted {
             if isOfflinePlayable(w) {
                 result.append(w)
             }
@@ -286,15 +366,11 @@ public final class RadioEngine {
     }
 
     public var homeQuickPicks: [RadioWork] {
-        let basePriority = localWorks + homeWorks
-        let priority: [RadioWork]
-        if isOffline {
-            let cachedFirst = basePriority.filter { isOfflinePlayable($0) }
-            let rest = basePriority.filter { !isOfflinePlayable($0) }
-            priority = cachedFirst + rest
-        } else {
-            priority = basePriority
+        if playingSavedStation != nil || playingOfflineLibrary {
+            return playableQueue.prefix(4).map(\.work)
         }
+        if isOffline { return Array(offlineWorks.prefix(4)) }
+        let priority = localWorks + homeWorks
         var picks: [RadioWork] = []
         var seen = Set<String>()
         for w in priority where w.isPlayable && seen.insert(w.workId).inserted {
@@ -356,9 +432,13 @@ public final class RadioEngine {
     }
 
     public var rankedQueue: [RankedRadioTrack] {
+        rank(allWorks, with: activeLens)
+    }
+
+    private func rank(_ tracks: [RadioWork], with lens: RadioLens?) -> [RankedRadioTrack] {
         RadioMath.rankTracks(
-            tracks: allWorks,
-            lens: activeLens,
+            tracks: tracks,
+            lens: lens,
             maxEnergy: maxEnergy,
             maxHeaviness: maxHeaviness,
             likedIDs: likedIDs,
@@ -368,14 +448,27 @@ public final class RadioEngine {
         )
     }
 
+    public var catalogPlayable: [RankedRadioTrack] {
+        let ranked = isOffline ? rank(offlineWorks, with: activeLens) : rankedQueue
+        #if os(watchOS)
+        // The watch plays only the owner's music it holds (copied from the phone), never the
+        // bundled sample catalogue: home tracks stream from the tailnet, which it cannot reach.
+        return ranked.filter { isOfflinePlayable($0.work) }
+        #else
+        return ranked.filter { $0.work.isPlayable }
+        #endif
+    }
+
     public var playableQueue: [RankedRadioTrack] {
-        let rawBase = rankedQueue.filter { $0.work.isPlayable }
-        let base: [RankedRadioTrack]
-        if isOffline {
-            base = rawBase.filter { isOfflinePlayable($0.work) } + rawBase.filter { !isOfflinePlayable($0.work) }
-        } else {
-            base = rawBase
+        if playingOfflineLibrary {
+            return offlineWorks.map { RankedRadioTrack(work: $0, score: 1) }
         }
+        if let saved = playingSavedStation ?? (isOffline ? availableSavedStations.first(where: { $0.id == selectedLensID }) : nil) {
+            return saved.tracks.filter(isOfflinePlayable).map { RankedRadioTrack(work: $0, score: 1) }
+        }
+        let base = stationOrder.isEmpty
+            ? catalogPlayable
+            : stationOrder.filter { !isOffline || isOfflinePlayable($0) }.map { RankedRadioTrack(work: $0, score: 1) }
         if queuedNextIDs.isEmpty { return base }
         let byId = Dictionary(uniqueKeysWithValues: base.map { ($0.work.workId, $0) })
         var pinned: [RankedRadioTrack] = []
@@ -395,8 +488,9 @@ public final class RadioEngine {
 
     public var filteredPlayable: [RankedRadioTrack] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return playableQueue }
-        return playableQueue.filter { matchesSearch($0.work, query: q) }
+        let catalog = catalogPlayable
+        guard !q.isEmpty else { return catalog }
+        return catalog.filter { matchesSearch($0.work, query: q) }
     }
 
     public var filteredDiscovery: [RankedRadioTrack] {
@@ -432,6 +526,7 @@ public final class RadioEngine {
     }
 
     public func syncFromManifold() async {
+        guard !isOffline else { return }
         do {
             let snap = try await ManifoldRadioClient.fetchSnapshot(hubBase: hubURL)
             if !snap.works.isEmpty {
@@ -450,7 +545,7 @@ public final class RadioEngine {
             }
             contributors = snap.contributors
             persistOfflineCatalog()
-            if currentWork == nil || currentWork?.isPlayable == false {
+            if savedStationID == nil && (currentWork == nil || currentWork?.isPlayable == false) {
                 currentWork = playableQueue.first?.work ?? rankedQueue.first?.work
             }
         } catch {
@@ -513,6 +608,7 @@ public final class RadioEngine {
             }
             try await loadHomeData(server: server)
         } catch {
+            guard server == RadioKeychain.normalizedServer(homeServerURL) else { return }
             homeServerConnected = false
             resetGlancebarState()
             if !silent {
@@ -527,6 +623,7 @@ public final class RadioEngine {
         do {
             try await loadHomeData(server: server)
         } catch {
+            guard server == RadioKeychain.normalizedServer(homeServerURL) else { return }
             homeServerConnected = false
             resetGlancebarState()
             if !silent {
@@ -552,6 +649,7 @@ public final class RadioEngine {
             count: 200,
             session: homeSession
         )) ?? []
+        guard server == RadioKeychain.normalizedServer(homeServerURL) else { return }
         let catalog = mergeHomeWorks(primary: hydrated, secondary: home.tracks)
         fullHomeCatalog = catalog
         homeWorks = catalog
@@ -559,10 +657,10 @@ public final class RadioEngine {
         homeServerConnected = true
         defaults.set(false, forKey: Self.homeServerDisconnectedKey)
         homeServerStatus = "Connected · \(catalog.count) tracks"
-        if selectedLensID == "lens:radio:late-wire", let firstStation = homeStations.first {
+        if savedStationID == nil, selectedLensID == "lens:radio:late-wire", let firstStation = homeStations.first {
             selectedLensID = firstStation.id
         }
-        if !isPlaying, let firstHome = homeWorks.first {
+        if savedStationID == nil, !isPlaying, let firstHome = homeWorks.first {
             let curID = currentWork?.workId ?? ""
             if currentWork == nil || (!curID.hasPrefix("home:") && !curID.hasPrefix("local:")) {
                 currentWork = firstHome
@@ -573,7 +671,12 @@ public final class RadioEngine {
         }
         persistOfflineCatalog()
         refreshOfflineStats()
-        if let now = try? await HomeRadioClient.fetchGlancebarNow(baseURL: server, session: homeSession) {
+        if !silentQA && !isOffline && !isExpensiveNetwork && offlineTrackCount < 30 && offlineSyncProgress == nil {
+            Task { @MainActor [weak self] in
+                await self?.syncOfflinePack(limit: 40)
+            }
+        }
+        if let now = try? await HomeRadioClient.fetchGlancebarNow(baseURL: server, session: homeSession), server == RadioKeychain.normalizedServer(homeServerURL) {
             glancebarAvailable = true
             glancebarNow = now
             startGlancebarPoll()
@@ -583,7 +686,15 @@ public final class RadioEngine {
     }
 
     public func disconnectHomeServer() {
+        selectionGeneration += 1
+        cancelCacheTasks()
+        savingStationID = nil
+        offlineSyncProgress = nil
+        savedStationID = nil
+        stationOrder = []
         resetGlancebarState()
+        controlGlancebar = false
+        pendingLocalPlayback = nil
         let server = RadioKeychain.normalizedServer(homeServerURL)
         if !server.isEmpty {
             RadioKeychain.deletePassword(server: server)
@@ -596,13 +707,14 @@ public final class RadioEngine {
         homeStations = []
         homeServerConnected = false
         homeServerStatus = "Local + Manifold CC0"
+        persistOfflineCatalog()
         if selectedLensID.hasPrefix("home-station:"), let first = lenses.first {
             selectedLensID = first.id
         }
     }
 
     public var isControllingGlancebar: Bool {
-        controlGlancebar && glancebarAvailable
+        controlGlancebar
     }
 
     public var glancebarRawTitle: String {
@@ -638,9 +750,10 @@ public final class RadioEngine {
     }
 
     public func refreshGlancebarNow() async {
+        guard !isOffline else { return }
         let server = RadioKeychain.normalizedServer(homeServerURL)
         guard !server.isEmpty else { return }
-        if let now = try? await HomeRadioClient.fetchGlancebarNow(baseURL: server, session: homeSession) {
+        if let now = try? await HomeRadioClient.fetchGlancebarNow(baseURL: server, session: homeSession), server == RadioKeychain.normalizedServer(homeServerURL) {
             glancebarAvailable = true
             glancebarNow = now
         }
@@ -650,7 +763,9 @@ public final class RadioEngine {
         let server = RadioKeychain.normalizedServer(homeServerURL)
         guard !server.isEmpty else { return }
         do {
-            if let now = try await HomeRadioClient.sendGlancebarCommand(baseURL: server, cmd: cmd, session: homeSession) {
+            let now = try await HomeRadioClient.sendGlancebarCommand(baseURL: server, cmd: cmd, session: homeSession)
+            guard server == RadioKeychain.normalizedServer(homeServerURL) else { return }
+            if let now {
                 glancebarAvailable = true
                 glancebarNow = now
             } else {
@@ -679,7 +794,6 @@ public final class RadioEngine {
         glancebarPollTask?.cancel()
         glancebarPollTask = nil
         glancebarAvailable = false
-        controlGlancebar = false
         glancebarNow = nil
     }
 
@@ -696,44 +810,79 @@ public final class RadioEngine {
     }
 
     public func selectLens(_ lens: RadioLens) {
+        if isOffline && !controlGlancebar {
+            if let station = availableSavedStations.first(where: { $0.id == lens.id }) {
+                playSavedStation(station)
+            } else {
+                setNotice("This station hasn’t been saved")
+            }
+            return
+        }
+        mixName = nil
+        selectionGeneration += 1
+        let selection = selectionGeneration
         selectedLensID = lens.id
+        playingOfflineLibrary = false
+        savedStationID = nil
+        stationOrder = []
         mapTarget = nil
         mapTargetLabel = nil
-        if lens.id.hasPrefix("home-station:") {
-            let stationKey = String(lens.id.dropFirst("home-station:".count))
-            if isControllingGlancebar {
+        if controlGlancebar {
+            if lens.id.hasPrefix("home-station:") {
+                let stationKey = String(lens.id.dropFirst("home-station:".count))
                 Task { await self.sendGlancebarCommand("mood:\(stationKey)") }
-                return
-            }
-            if isOffline, let top = playableQueue.first?.work {
-                play(top, autoStart: isPlaying)
-                return
-            }
-            let server = homeServerURL
-            let session = homeSession
-            Task {
-                if let picks = try? await HomeRadioClient.fetchStationQueue(
-                    baseURL: server,
-                    mood: "station:\(stationKey)",
-                    count: 40,
-                    session: session
-                ), !picks.isEmpty {
-                    await MainActor.run {
-                        self.homeWorks = self.mergeHomeWorks(primary: picks, secondary: self.fullHomeCatalog)
-                        if let first = picks.first {
-                            self.play(first, autoStart: true)
-                        }
-                    }
-                }
             }
             return
         }
-        if isControllingGlancebar {
+        guard lens.id.hasPrefix("home-station:") else {
+            if let top = playableQueue.first?.work { play(top, autoStart: isPlaying) }
             return
         }
-        if let top = playableQueue.first?.work {
-            play(top, autoStart: isPlaying)
+        let server = homeServerURL
+        Task {
+            let picks = try? await fetchStationTracks(lens, server: server, vary: true)
+            guard selectionGeneration == selection, server == homeServerURL, !controlGlancebar else { return }
+            if let picks, let first = picks.first {
+                stationOrder = picks
+                homeWorks = mergeHomeWorks(primary: picks, secondary: fullHomeCatalog)
+                play(first)
+            } else if let station = availableSavedStations.first(where: { $0.id == lens.id }) {
+                playSavedStation(station)
+            } else {
+                setNotice("Station unavailable")
+            }
         }
+    }
+
+    private func fetchStationTracks(_ lens: RadioLens, server: String, vary: Bool = false) async throws -> [RadioWork] {
+        if lens.id.hasPrefix("home-station:") {
+            let key = String(lens.id.dropFirst("home-station:".count))
+            let tracks = try await HomeRadioClient.fetchStationQueue(baseURL: server, mood: "station:\(key)", count: 40,
+                                                                     vary: vary, session: homeSession)
+            return mergeHomeWorks(primary: tracks, secondary: [])
+        }
+        let ordered = rank(allWorks, with: lens)
+        return Array(ordered.map(\.work).filter { $0.localBookmark != nil || !($0.streamUrl ?? "").isEmpty }.prefix(40))
+    }
+
+    public func playSavedStation(_ station: SavedRadioStation, startAt: RadioWork? = nil) {
+        let start = startAt.flatMap { s in station.tracks.first(where: { $0.workId == s.workId && isOfflinePlayable($0) }) }
+        guard let first = start ?? station.tracks.first(where: isOfflinePlayable) else {
+            setNotice("No downloaded tracks in this station")
+            return
+        }
+        guard !controlGlancebar else {
+            pendingLocalPlayback = .station(station)
+            return
+        }
+        mixName = nil
+        selectionGeneration += 1
+        selectedLensID = station.id
+        playingOfflineLibrary = false
+        savedStationID = station.id
+        stationOrder = []
+        queuedNextIDs = []
+        play(first)
     }
 
     public func selectMood(_ preset: RadioMoodPreset) {
@@ -804,24 +953,94 @@ public final class RadioEngine {
         setNotice("Up next: \(work.title)")
     }
 
+    public func playFromOfflineLibrary(_ work: RadioWork) {
+        guard !controlGlancebar, isOfflinePlayable(work) else {
+            if controlGlancebar { pendingLocalPlayback = .offlineTrack(work) }
+            return
+        }
+        savedStationID = nil
+        playingOfflineLibrary = true
+        mixName = nil
+        play(work)
+    }
+
+    /// A workout mix from the songs this device holds: the most energetic third (at least 40),
+    /// skipping recent plays and dislikes, shuffled so each session starts differently.
+    /// `intensity` 0...1 is the energy aimed at (0.8 for lifting; lower on a low-readiness day).
+    @discardableResult
+    public func playWorkoutMix(intensity: Double = 0.8) -> Bool {
+        let recent = recentlyPlayedIDs()
+        let pool = offlineWorks.filter { !dislikedIDs.contains($0.workId) }
+        guard !pool.isEmpty else {
+            setNotice("No songs on this device yet")
+            return false
+        }
+        func fit(_ w: RadioWork) -> Double {
+            let e = w.energy ?? 0.45
+            let liked = likedIDs.contains(w.workId) ? 0.05 : 0
+            let stale = recent.contains(w.workId) ? 0.5 : 0
+            return abs(e - intensity) - liked + stale
+        }
+        let ranked = pool.sorted { fit($0) < fit($1) }
+        let mix = Array(ranked.prefix(max(40, pool.count / 3))).shuffled()
+        selectionGeneration += 1
+        playingOfflineLibrary = false
+        savedStationID = nil
+        stationOrder = mix
+        mixName = "Workout mix"
+        play(mix[0], autoStart: true)
+        return true
+    }
+
     public func play(_ work: RadioWork, autoStart: Bool = true) {
         guard work.isPlayable else {
             setNotice("Tap Apple Music or YouTube in Now Playing to listen")
             return
         }
-        if autoStart && controlGlancebar {
-            controlGlancebar = false
+        if controlGlancebar {
+            if autoStart { pendingLocalPlayback = .track(work) }
+            return
         }
+        selectionGeneration += 1
+        if playingOfflineLibrary && !isOfflinePlayable(work) { playingOfflineLibrary = false }
+        if isOffline && !isOfflinePlayable(work) {
+            setNotice("This track hasn’t been downloaded")
+            return
+        }
+        if let pack = availableSavedStations.first(where: { $0.id == defaults.string(forKey: "otr.playingSavedStation") }),
+           !pack.tracks.contains(where: { $0.workId == work.workId }) {
+            savedStationID = nil
+        }
+        consecutiveFailures = 0
+        playLocal(work, autoStart: autoStart)
+    }
+
+    public func confirmLocalPlayback(_ request: LocalPlaybackRequest) {
+        pendingLocalPlayback = nil
+        controlGlancebar = false
+        switch request {
+        case .track(let work): play(work)
+        case .offlineTrack(let work): playFromOfflineLibrary(work)
+        case .station(let station): playSavedStation(station)
+        }
+    }
+
+    private func playLocal(_ work: RadioWork, autoStart: Bool) {
         currentWork = work
         queuedNextIDs.removeAll { $0 == work.workId }
+        if autoStart {
+            notePlayStarted(work)
+            sendHomeEvent(work, event: "start")
+        }
         elapsedSec = 0
         durationSec = work.isPreviewOnly ? 30 : Double(work.durationSec ?? 180)
         playbackNotice = nil
-        consecutiveFailures = 0
 
         let targetURL = resolvePlaybackURL(for: work)
         guard let url = targetURL else {
+            player.replaceCurrentItem(with: nil)
             isPlaying = false
+            updateNowPlayingInfo()
             return
         }
 
@@ -842,7 +1061,7 @@ public final class RadioEngine {
             item = AVPlayerItem(asset: asset)
         }
 
-        observeItemStatus(item, work: work)
+        observeItemStatus(item)
         player.replaceCurrentItem(with: item)
         if silentQA {
             player.isMuted = true
@@ -869,8 +1088,8 @@ public final class RadioEngine {
             isPlaying = false
             updateNowPlayingInfo()
         } else {
-            if player.currentItem == nil {
-                if let w = currentWork, w.isPlayable {
+            if player.currentItem == nil || player.currentItem?.status == .failed || (isOffline && currentWork.map { !isOfflinePlayable($0) } == true) {
+                if let w = currentWork, w.isPlayable, (!isOffline || isOfflinePlayable(w)) {
                     play(w, autoStart: true)
                 } else if let first = playableQueue.first?.work {
                     play(first, autoStart: true)
@@ -902,13 +1121,60 @@ public final class RadioEngine {
             return
         }
         let q = playableQueue
-        guard !q.isEmpty else { return }
-        if let cur = currentWork, let idx = q.firstIndex(where: { $0.work.workId == cur.workId }) {
-            let nextIdx = (idx + 1) % q.count
-            play(q[nextIdx].work, autoStart: isPlaying)
-        } else if let first = q.first?.work {
-            play(first, autoStart: isPlaying)
+        guard !q.isEmpty else {
+            player.pause()
+            isPlaying = false
+            updateNowPlayingInfo()
+            return
         }
+        let autoStart = isPlaying
+        let idx = currentWork.flatMap { cur in q.firstIndex(where: { $0.work.workId == cur.workId }) }
+        // The end of a home station's queue: a fresh varied queue, not the same songs again
+        // from the top (28 Nov 2026: a 40-song queue looped every ~2.5 h).
+        if let idx, idx == q.count - 1, queuedNextIDs.isEmpty, refreshStationQueue(autoStart: autoStart) {
+            return
+        }
+        if let next = Self.nextUnheard(in: q.map(\.work), after: idx, recent: recentlyPlayedIDs()) {
+            play(next, autoStart: autoStart)
+        }
+    }
+
+    /// The next song after `index`, skipping songs started in the last six hours while any
+    /// other is left; with all heard, simply the next one.
+    nonisolated static func nextUnheard(in works: [RadioWork], after index: Int?, recent: Set<String>) -> RadioWork? {
+        guard !works.isEmpty else { return nil }
+        let start = index.map { $0 + 1 } ?? 0
+        for step in 0..<works.count {
+            let j = (start + step) % works.count
+            if j == index { continue }                          // not the song that just ended
+            if !recent.contains(works[j].workId) { return works[j] }
+        }
+        return works[start % works.count]
+    }
+
+    /// Asks the home server for a new varied queue for the current home station and plays its
+    /// first unheard song. False when there is nothing to refresh (offline, not a home station).
+    private func refreshStationQueue(autoStart: Bool) -> Bool {
+        guard !isOffline, !homeServerURL.isEmpty, savedStationID == nil, !playingOfflineLibrary,
+              let lens = activeLens, lens.id.hasPrefix("home-station:") else { return false }
+        let server = homeServerURL
+        let generation = selectionGeneration
+        let finished = currentWork?.workId
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let picks = try? await self.fetchStationTracks(lens, server: server, vary: true)
+            guard generation == self.selectionGeneration, server == self.homeServerURL else { return }
+            let recent = self.recentlyPlayedIDs()
+            if let picks, !picks.isEmpty {
+                self.stationOrder = picks
+                self.homeWorks = self.mergeHomeWorks(primary: picks, secondary: self.fullHomeCatalog)
+                let pick = picks.first(where: { !recent.contains($0.workId) && $0.workId != finished }) ?? picks[0]
+                self.play(pick, autoStart: autoStart)
+            } else if let next = Self.nextUnheard(in: self.playableQueue.map(\.work), after: nil, recent: recent) {
+                self.play(next, autoStart: autoStart)
+            }
+        }
+        return true
     }
 
     public func skipPrevious() {
@@ -1069,6 +1335,7 @@ public final class RadioEngine {
         if let cached = offlineStore.localAudioURL(for: work) {
             return cached
         }
+        guard !isOffline && savedStationID == nil && !playingOfflineLibrary else { return nil }
         if let s = work.streamUrl, !s.isEmpty, let u = URL(string: s) {
             return u
         }
@@ -1079,6 +1346,7 @@ public final class RadioEngine {
     }
 
     public func refreshOfflineStats() {
+        stationSummaries.removeAll()
         let stats = offlineStore.stats()
         offlineTrackCount = stats.trackCount
         offlineBytes = stats.totalBytes
@@ -1095,15 +1363,100 @@ public final class RadioEngine {
         offlineStore.saveCatalog(snap)
     }
 
+    private func cancelCacheTasks() {
+        cacheGeneration += 1
+        for task in cacheTasks.values { task.cancel() }
+        cacheTasks.removeAll()
+    }
+
     public func clearOfflineCache() {
+        if savedStationID != nil || playingOfflineLibrary {
+            player.replaceCurrentItem(with: nil)
+            isPlaying = false
+            updateNowPlayingInfo()
+        }
+        cancelCacheTasks()
+        savingStationID = nil
+        savedStationID = nil
+        savedStations = []
+        playingOfflineLibrary = false
         offlineStore.clearMedia()
         refreshOfflineStats()
         offlineSyncProgress = nil
         offlineSyncStatus = "Cleared offline cache"
     }
 
+    public func stationSummary(_ station: SavedRadioStation) -> (count: Int, bytes: Int64) {
+        // Keep playback's progress updates from rescanning each station's files.
+        _ = offlineTrackCount
+        _ = offlineBytes
+        let key = "\(station.server ?? "")|\(station.id)"
+        if let summary = stationSummaries[key] { return summary }
+        var count = 0
+        var bytes: Int64 = 0
+        for track in station.tracks where isOfflinePlayable(track) {
+            count += 1
+            if let url = resolvePlaybackURL(for: track) {
+                defer { if track.localBookmark != nil { url.stopAccessingSecurityScopedResource() } }
+                bytes += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+        }
+        stationSummaries[key] = (count, bytes)
+        return (count, bytes)
+    }
+
+    public func saveStation(_ lens: RadioLens) async {
+        guard offlineSyncProgress == nil else { return }
+        let generation = cacheGeneration
+        let server = homeServerURL
+        savingStationID = lens.id
+        offlineSyncProgress = 0
+        defer {
+            if generation == cacheGeneration {
+                savingStationID = nil
+                offlineSyncProgress = nil
+            }
+        }
+        do {
+            let station: SavedRadioStation
+            if let saved = availableSavedStations.first(where: { $0.id == lens.id }) {
+                station = saved
+            } else {
+                let tracks: [RadioWork]
+                if selectedLensID == lens.id && !stationOrder.isEmpty {
+                    tracks = stationOrder
+                } else {
+                    if isOffline && lens.isHomeStation { setNotice("Connect to save this station"); return }
+                    tracks = try await fetchStationTracks(lens, server: server)
+                }
+                guard generation == cacheGeneration, server == homeServerURL else { return }
+                guard !tracks.isEmpty else { setNotice("No downloadable tracks"); return }
+                station = SavedRadioStation(lens: lens, tracks: tracks, server: tracks.contains(where: { $0.workId.hasPrefix("home:") }) ? RadioKeychain.normalizedServer(server) : nil)
+                let updated = savedStations.filter { !($0.id == station.id && $0.server == station.server) } + [station]
+                try offlineStore.saveStations(updated)
+                savedStations = updated
+            }
+            for (index, track) in station.tracks.enumerated() {
+                guard generation == cacheGeneration, server == homeServerURL else { return }
+                if !isOffline && !isOfflinePlayable(track) { _ = await cacheAudioAndArt(for: track) }
+                guard generation == cacheGeneration, server == homeServerURL else { return }
+                offlineSyncProgress = Double(index + 1) / Double(station.tracks.count)
+                refreshOfflineStats()
+            }
+            let count = stationSummary(station).count
+            if count > 0, selectedLensID == station.id, savedStationID == nil {
+                defaults.set(station.id, forKey: "otr.playingSavedStation")
+            }
+            offlineSyncStatus = "\(lens.name) · \(count)/\(station.tracks.count) downloaded"
+            setNotice(offlineSyncStatus)
+        } catch {
+            if generation == cacheGeneration { setNotice("Couldn’t save \(lens.name)") }
+        }
+    }
+
     public func syncOfflinePack(limit: Int = 50) async {
         guard offlineSyncProgress == nil else { return }
+        let generation = cacheGeneration
         var seen = Set<String>()
         var candidates: [RadioWork] = []
         let homePriority = playableQueue.map(\.work).filter { $0.workId.hasPrefix("home:") }
@@ -1128,6 +1481,7 @@ public final class RadioEngine {
             if await cacheAudioAndArt(for: work) {
                 saved += 1
             }
+            guard generation == cacheGeneration else { return }
             refreshOfflineStats()
             offlineSyncProgress = Double(idx + 1) / Double(candidates.count)
             offlineSyncStatus = "Cached \(saved) of \(idx + 1)/\(candidates.count)"
@@ -1141,15 +1495,18 @@ public final class RadioEngine {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let unavailable = path.status != .satisfied
+            let expensive = path.isExpensive || path.isConstrained
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let wasOffline = self.isOffline
                 self.isOffline = unavailable
-                if unavailable && !self.isPlaying {
-                    if let cur = self.currentWork, !self.isOfflinePlayable(cur),
-                       let offlineHit = self.offlineWorks.first {
-                        self.currentWork = offlineHit
-                        self.durationSec = Double(offlineHit.durationSec ?? 210)
+                self.isExpensiveNetwork = expensive
+                if unavailable && !self.isPlaying && !self.controlGlancebar,
+                   let cur = self.currentWork,
+                   (self.player.currentItem?.asset as? AVURLAsset)?.url.isFileURL != true {
+                    self.player.replaceCurrentItem(with: nil)
+                    if let offlineHit = self.isOfflinePlayable(cur) ? cur : self.playableQueue.first?.work {
+                        self.play(offlineHit, autoStart: false)
                     }
                 } else if wasOffline && !unavailable {
                     await self.syncFromManifold()
@@ -1175,17 +1532,26 @@ public final class RadioEngine {
 
     private func cacheWorkInBackground(_ work: RadioWork) {
         guard !offlineStore.isAudioCached(work) else { return }
-        guard inFlightCacheIDs.insert(work.workId).inserted else { return }
+        let generation = cacheGeneration
         Task {
-            _ = await self.cacheAudioAndArt(for: work)
-            await MainActor.run {
-                self.inFlightCacheIDs.remove(work.workId)
-                self.refreshOfflineStats()
-            }
+            guard generation == cacheGeneration else { return }
+            _ = await cacheAudioAndArt(for: work)
+            refreshOfflineStats()
         }
     }
 
     private func cacheAudioAndArt(for work: RadioWork) async -> Bool {
+        if let task = cacheTasks[work.workId] { return await task.value }
+        let generation = cacheGeneration
+        let task = Task { await downloadAudioAndArt(for: work, generation: generation) }
+        cacheTasks[work.workId] = task
+        let saved = await task.value
+        if generation == cacheGeneration { cacheTasks.removeValue(forKey: work.workId) }
+        return saved
+    }
+
+    private func downloadAudioAndArt(for work: RadioWork, generation: Int) async -> Bool {
+        guard !Task.isCancelled, generation == cacheGeneration else { return false }
         var cachedAudio = offlineStore.isAudioCached(work)
         if !cachedAudio, let streamStr = work.streamUrl, let rawURL = URL(string: streamStr) {
             let fetchURL = aacPreferredURL(for: rawURL)
@@ -1194,14 +1560,16 @@ public final class RadioEngine {
             if let (data, resp) = try? await homeSession.data(for: req),
                let http = resp as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
-               !data.isEmpty {
-                let ext = rawURL.pathExtension.isEmpty ? "m4a" : rawURL.pathExtension
+               !data.isEmpty, !(http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().hasPrefix("text/"),
+               generation == cacheGeneration {
+                let isWave = ["audio/wav", "audio/x-wav", "audio/wave"].contains(http.mimeType ?? "")
+                let ext = isWave ? "wav" : (rawURL.pathExtension.isEmpty ? "m4a" : rawURL.pathExtension)
                 if offlineStore.saveAudio(data, for: work, ext: ext) != nil {
                     cachedAudio = true
                 }
             }
         }
-        if let artStr = work.artUrl,
+        if generation == cacheGeneration, let artStr = work.artUrl,
            let artURL = URL(string: artStr),
            offlineStore.localArtURL(forRemoteURL: artURL) == nil,
            let artKey = offlineStore.mediaKey(fromArtURL: artURL) {
@@ -1209,7 +1577,7 @@ public final class RadioEngine {
             artReq.setValue(ManifoldRadioClient.httpUserAgent, forHTTPHeaderField: "User-Agent")
             if let (artData, artResp) = try? await homeSession.data(for: artReq),
                let http = artResp as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode) {
+               (200..<300).contains(http.statusCode), generation == cacheGeneration {
                 offlineStore.saveArt(artData, for: artKey)
             }
         }
@@ -1226,13 +1594,42 @@ public final class RadioEngine {
     }
 
     private func sendHomeEvent(_ work: RadioWork, event: String) {
-        guard let token = work.pickToken, !homeServerURL.isEmpty else { return }
+        // Every home song is reported while online, cached or saved ones included (by track id):
+        // before 28 Nov 2026 only queue picks were, so the repeats left no trace.
+        guard !isOffline, !homeServerURL.isEmpty, work.workId.hasPrefix("home:") else { return }
+        let token = work.pickToken ?? ""
+        let trackID = String(work.workId.dropFirst("home:".count))
         let server = homeServerURL
         let pos = elapsedSec
         let session = homeSession
         Task {
-            await HomeRadioClient.sendEvent(baseURL: server, pickToken: token, event: event, pos: pos, session: session)
+            await HomeRadioClient.sendEvent(baseURL: server, pickToken: token, event: event, pos: pos,
+                                            trackID: trackID, session: session)
         }
+    }
+
+    // MARK: Play history (this phone)
+
+    static let playHistoryKey = "otr.playHistory"
+    static let playHistoryLimit = 400
+    static let recentPlayWindow: TimeInterval = 6 * 3600
+
+    /// Song ids started on this phone, newest last, with when ("id@epoch").
+    func notePlayStarted(_ work: RadioWork, at date: Date = Date()) {
+        var rows = defaults.stringArray(forKey: Self.playHistoryKey) ?? []
+        rows.append("\(work.workId)@\(Int(date.timeIntervalSince1970))")
+        defaults.set(Array(rows.suffix(Self.playHistoryLimit)), forKey: Self.playHistoryKey)
+    }
+
+    /// Songs started in the last `window` seconds.
+    func recentlyPlayedIDs(within window: TimeInterval = recentPlayWindow, now: Date = Date()) -> Set<String> {
+        let cutoff = now.timeIntervalSince1970 - window
+        var out = Set<String>()
+        for row in defaults.stringArray(forKey: Self.playHistoryKey) ?? [] {
+            guard let at = row.lastIndex(of: "@"), let t = Double(row[row.index(after: at)...]), t >= cutoff else { continue }
+            out.insert(String(row[..<at]))
+        }
+        return out
     }
 
     private func setNotice(_ msg: String) {
@@ -1255,7 +1652,50 @@ public final class RadioEngine {
         } catch {
             // Safe fallback if simulator denies category change
         }
+        #elseif os(watchOS)
+        // watchOS only plays long-form audio over Bluetooth. `activate` connects AirPods that
+        // are already near the watch on its own, and shows the system device picker only when
+        // none is connected; playback resumes once a route is up (or stops if it is dismissed).
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        session.activate(options: []) { [weak self] ok, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if ok {
+                    if self.isPlaying { self.player.play() }
+                } else {
+                    self.player.pause()
+                    self.isPlaying = false
+                    self.setNotice("Connect AirPods to play")
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
         #endif
+    }
+
+    /// Re-reads the catalog, saved stations and file counts after another device (the paired
+    /// iPhone) has written into the offline store.
+    public func reloadOfflineStore() {
+        if let snap = offlineStore.loadCatalog() {
+            if !snap.works.isEmpty { works = snap.works }
+            if !snap.lenses.isEmpty { lenses = snap.lenses }
+            fullHomeCatalog = snap.homeWorks
+            homeWorks = snap.homeWorks
+            homeStations = snap.homeStations
+            contributors = snap.contributors
+        }
+        savedStations = offlineStore.loadStations()
+        #if os(watchOS)
+        if let data = try? Data(contentsOf: offlineStore.rootURL.appendingPathComponent("watchlib.json")),
+           let lib = try? JSONDecoder().decode([RadioWork].self, from: data) {
+            libraryWorks = lib
+        }
+        #endif
+        refreshOfflineStats()
+        if !isPlaying, currentWork.map(isOfflinePlayable) != true, let first = offlineWorks.first {
+            currentWork = first
+        }
     }
 
     private func installObservers() {
@@ -1279,29 +1719,46 @@ public final class RadioEngine {
             queue: .main
         ) { [weak self] note in
             Task { @MainActor in
-                guard let self, let finished = note.object as? AVPlayerItem,
-                      finished === self.player.currentItem else { return }
-                if let cur = self.currentWork {
-                    self.sendHomeEvent(cur, event: "finish")
-                }
-                self.skipNext()
+                if let finished = note.object as? AVPlayerItem { self?.playbackDidEnd(finished) }
+            }
+        }
+        failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+                                                                 object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in
+                if let item = note.object as? AVPlayerItem { self?.advanceAfterFailure(of: item) }
             }
         }
     }
 
-    private func observeItemStatus(_ item: AVPlayerItem, work: RadioWork) {
+    func playbackDidEnd(_ item: AVPlayerItem) {
+        guard item === player.currentItem, isPlaying, !controlGlancebar else { return }
+        if let currentWork { sendHomeEvent(currentWork, event: "finish") }
+        skipNext()
+    }
+
+    private func observeItemStatus(_ item: AVPlayerItem) {
         itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
             guard observed.status == .failed else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.player.currentItem === observed else { return }
-                self.consecutiveFailures += 1
-                self.setNotice("Stream unavailable for \(work.title)")
-                if self.consecutiveFailures < max(2, self.playableQueue.count) {
-                    self.skipNext()
-                } else {
-                    self.isPlaying = false
-                }
-            }
+            Task { @MainActor in self?.advanceAfterFailure(of: observed) }
+        }
+    }
+
+    private func advanceAfterFailure(of item: AVPlayerItem) {
+        guard item === player.currentItem, !controlGlancebar, let work = currentWork else { return }
+        let queue = playableQueue
+        let index = queue.firstIndex { $0.work.workId == work.workId }
+        if index != nil { consecutiveFailures += 1 }
+        if isPlaying && savedStationID == nil && !playingOfflineLibrary && consecutiveFailures >= 2 && startBestOfflineFallback(preferredLensID: selectedLensID) {
+            return
+        }
+        if isPlaying, consecutiveFailures < queue.count {
+            let next = index.map { ($0 + 1) % queue.count } ?? 0
+            playLocal(queue[next].work, autoStart: true)
+        } else {
+            player.pause()
+            isPlaying = false
+            updateNowPlayingInfo()
+            setNotice("Stream unavailable for \(work.title)")
         }
     }
 
@@ -1360,6 +1817,292 @@ public final class RadioEngine {
         if let lensName = activeLens?.name {
             info[MPMediaItemPropertyAlbumTitle] = lensName
         }
+        if let art = nowPlayingArtwork(for: cur) {
+            info[MPMediaItemPropertyArtwork] = art
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// Cover art for the lock screen, Control Center, CarPlay and the watch: the offline copy
+    /// when there is one, else fetched once (with the home server's cookie) and the Now Playing
+    /// entry refreshed when it lands.
+    private func nowPlayingArtwork(for work: RadioWork) -> MPMediaItemArtwork? {
+        if let hit = nowPlayingArt, hit.id == work.workId { return hit.art }
+        let remote = work.artUrl.flatMap(URL.init(string:))
+        let local = remote.flatMap(offlineStore.localArtURL(forRemoteURL:)) ?? offlineStore.localArtURL(for: work)
+        if let local, let data = try? Data(contentsOf: local), let art = Self.makeArtwork(data) {
+            nowPlayingArt = (work.workId, art)
+            return art
+        }
+        guard let remote, artFetchID != work.workId else { return nil }
+        artFetchID = work.workId
+        let id = work.workId
+        let session = homeSession
+        let store = offlineStore
+        Task { @MainActor [weak self] in
+            var req = URLRequest(url: remote)
+            req.setValue(ManifoldRadioClient.httpUserAgent, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let art = Self.makeArtwork(data) else { return }
+            if let key = store.mediaKey(fromArtURL: remote) { store.saveArt(data, for: key) }
+            guard let self, self.currentWork?.workId == id else { return }
+            self.nowPlayingArt = (id, art)
+            self.updateNowPlayingInfo()
+        }
+        return nil
+    }
+
+    private static func makeArtwork(_ data: Data) -> MPMediaItemArtwork? {
+        #if os(macOS)
+        guard let image = NSImage(data: data) else { return nil }
+        #else
+        guard let image = UIImage(data: data) else { return nil }
+        #endif
+        return MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    }
+
+    // MARK: - Drive / CarPlay Background Autoplay
+
+    public func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "ontotheradio" else { return }
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let host = url.host?.lowercased() ?? ""
+        // "open" just brings the app forward (the complication uses it while music is playing).
+        if host == "open" { return }
+        if host == "sync" {
+            let rawLimit = Int(comps?.queryItems?.first(where: { $0.name == "limit" })?.value ?? "") ?? 60
+            let clampedLimit = min(120, max(10, rawLimit))
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.homeServerConnected && !self.homeServerURL.isEmpty && !self.isOffline {
+                    await self.withTimeout(seconds: 4.0) {
+                        await self.refreshHomeLibrary(silent: true)
+                    }
+                }
+                await self.syncOfflinePack(limit: clampedLimit)
+            }
+            return
+        }
+        let station = comps?.queryItems?.first(where: { $0.name == "station" })?.value
+        let mood = comps?.queryItems?.first(where: { $0.name == "mood" })?.value
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.startDrivePlayback(stationKey: station, mood: mood)
+        }
+    }
+
+    @discardableResult
+    private func startBestOfflineFallback(preferredLensID: String?) -> Bool {
+        // Varied, not first-in-list (28 Nov 2026: the car start must not play the same music
+        // every drive): the matching saved station if there is one, else any saved station at
+        // random; within it, a start track that has not opened a recent drive.
+        let playable = availableSavedStations.filter { $0.tracks.contains(where: isOfflinePlayable) }
+        let station = playable.first(where: { $0.id == preferredLensID }) ?? playable.randomElement()
+        if let station {
+            playSavedStation(station, startAt: driveOpener(from: station.tracks.filter(isOfflinePlayable)))
+            return true
+        }
+        if let pick = driveOpener(from: offlineWorks) {
+            playFromOfflineLibrary(pick)
+            return true
+        }
+        return false
+    }
+
+    static let driveRecentOpenersKey = "otr.driveRecentOpeners"
+    static let driveRecentOpenersLimit = 30
+    static let driveOpenerPool = 12
+
+    /// A start track for a drive: drawn at random from the best `driveOpenerPool` of `works`
+    /// (already best-first), skipping tracks that opened one of the last 30 drives when it can.
+    func driveOpener(from works: [RadioWork]) -> RadioWork? {
+        let recent = Set(defaults.stringArray(forKey: Self.driveRecentOpenersKey) ?? [])
+        let fresh = works.filter { !recent.contains($0.workId) }
+        return Array((fresh.isEmpty ? works : fresh).prefix(Self.driveOpenerPool)).randomElement()
+    }
+
+    func noteDriveOpener(_ work: RadioWork) {
+        var recent = defaults.stringArray(forKey: Self.driveRecentOpenersKey) ?? []
+        recent.removeAll { $0 == work.workId }
+        recent.append(work.workId)
+        defaults.set(Array(recent.suffix(Self.driveRecentOpenersLimit)), forKey: Self.driveRecentOpenersKey)
+    }
+
+    public func startDrivePlayback(stationKey: String?, mood: String? = nil) async -> DrivePlaybackResult {
+        // CarPlay reconnecting (a stop at the servo, a Bluetooth blip) re-runs the shortcut:
+        // music already playing on this phone carries on rather than starting over.
+        if isPlaying, !controlGlancebar, let current = currentWork {
+            return DrivePlaybackResult(stationName: activeLens?.name ?? "Onto the Radio",
+                                       trackTitle: current.title, trackArtist: current.creator, started: true)
+        }
+        controlGlancebar = false
+        pendingLocalPlayback = nil
+
+        #if os(watchOS)
+        // The watch holds the owner's music copied from the phone; play that, never samples.
+        if startBestOfflineFallback(preferredLensID: nil) {
+            return DrivePlaybackResult(stationName: activeLens?.name ?? "Onto the Radio",
+                                       trackTitle: currentWork?.title ?? "", trackArtist: currentWork?.creator ?? "",
+                                       started: isPlaying)
+        }
+        playbackNotice = "Your music is still copying from iPhone"
+        return DrivePlaybackResult(stationName: "Onto the Radio", trackTitle: "", trackArtist: "", started: false)
+        #endif
+
+        if let moodRaw = mood?.trimmingCharacters(in: .whitespacesAndNewlines), !moodRaw.isEmpty,
+           let preset = RadioMoodPreset.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(moodRaw) == .orderedSame }) {
+            moodPreset = preset
+            maxEnergy = preset.maxEnergy
+            maxHeaviness = preset.maxHeaviness
+        }
+
+        let cleanServer = RadioKeychain.normalizedServer(homeServerURL)
+        if !isOffline && !cleanServer.isEmpty && homeStations.isEmpty {
+            await withTimeout(seconds: 2.0) { [weak self] in
+                await self?.refreshHomeLibrary(silent: true)
+            }
+        }
+
+        let trimmedKey = stationKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matchedLens = resolveDriveLens(for: trimmedKey)
+
+        if isOffline || cleanServer.isEmpty {
+            if startBestOfflineFallback(preferredLensID: matchedLens?.id) {
+                if let opened = currentWork, isPlaying { noteDriveOpener(opened) }
+                let resolvedStation = activeLens?.name ?? (trimmedKey.isEmpty ? "Offline Radio" : trimmedKey)
+                return DrivePlaybackResult(
+                    stationName: resolvedStation,
+                    trackTitle: currentWork?.title ?? resolvedStation,
+                    trackArtist: currentWork?.creator ?? "",
+                    started: isPlaying
+                )
+            }
+        }
+
+        if let lens = matchedLens {
+            selectionGeneration += 1
+            selectedLensID = lens.id
+            playingOfflineLibrary = false
+            savedStationID = nil
+            stationOrder = []
+            mapTarget = nil
+            mapTargetLabel = nil
+
+            if (isOffline || !homeServerConnected) && startBestOfflineFallback(preferredLensID: lens.id) {
+                // Started cached station or offline library
+            } else if lens.id.hasPrefix("home-station:"), !cleanServer.isEmpty, !isOffline {
+                let serverSnapshot = homeServerURL
+                let picks = await fetchWithTimeout(seconds: 2.0) { [weak self] in
+                    try? await self?.fetchStationTracks(lens, server: serverSnapshot, vary: true)
+                }
+                if let picks, let first = picks.first {
+                    stationOrder = picks
+                    homeWorks = mergeHomeWorks(primary: picks, secondary: fullHomeCatalog)
+                    play(first, autoStart: true)
+                } else if !startBestOfflineFallback(preferredLensID: lens.id),
+                          let top = driveOpener(from: playableQueue.map(\.work)) {
+                    play(top, autoStart: true)
+                }
+            } else if let top = driveOpener(from: playableQueue.map(\.work)) {
+                play(top, autoStart: true)
+            } else {
+                _ = startBestOfflineFallback(preferredLensID: lens.id)
+            }
+        } else if !trimmedKey.isEmpty, !cleanServer.isEmpty, !isOffline {
+            let stationMood = trimmedKey.hasPrefix("station:") ? trimmedKey : "station:\(trimmedKey)"
+            let session = homeSession
+            let picks = await fetchWithTimeout(seconds: 2.0) {
+                try? await HomeRadioClient.fetchStationQueue(baseURL: cleanServer, mood: stationMood, count: 40,
+                                                             vary: true, session: session)
+            }
+            if let picks, let first = picks.first {
+                let syntheticID = trimmedKey.hasPrefix("home-station:") ? trimmedKey : "home-station:\(trimmedKey)"
+                let displayName = trimmedKey.replacingOccurrences(of: "station:", with: "").uppercased()
+                let syntheticLens = RadioLens(
+                    id: syntheticID,
+                    domain: "radio",
+                    name: displayName,
+                    summary: "Drive mix",
+                    issuer: "home-server",
+                    issuerHandle: "home.library",
+                    modelId: "",
+                    anchors: [],
+                    source: .home
+                )
+                if !homeStations.contains(where: { $0.id == syntheticID }) {
+                    homeStations.append(syntheticLens)
+                }
+                selectionGeneration += 1
+                selectedLensID = syntheticID
+                playingOfflineLibrary = false
+                savedStationID = nil
+                stationOrder = picks
+                homeWorks = mergeHomeWorks(primary: picks, secondary: fullHomeCatalog)
+                play(first, autoStart: true)
+            } else if !startBestOfflineFallback(preferredLensID: nil),
+                      let top = driveOpener(from: playableQueue.map(\.work)) {
+                play(top, autoStart: true)
+            }
+        } else if !startBestOfflineFallback(preferredLensID: nil),
+                  let top = driveOpener(from: playableQueue.map(\.work)) {
+            play(top, autoStart: true)
+        }
+        if let opened = currentWork, isPlaying { noteDriveOpener(opened) }
+
+        let resolvedStation = activeLens?.name ?? (trimmedKey.isEmpty ? "Onto the Radio" : trimmedKey)
+        return DrivePlaybackResult(
+            stationName: resolvedStation,
+            trackTitle: currentWork?.title ?? resolvedStation,
+            trackArtist: currentWork?.creator ?? "",
+            started: isPlaying
+        )
+    }
+
+    private func resolveDriveLens(for key: String) -> RadioLens? {
+        guard !key.isEmpty else {
+            return homeStations.first ?? availableSavedStations.first?.lens ?? allLenses.first
+        }
+        let folded = key.lowercased()
+        let candidates = allLenses
+        if let exact = candidates.first(where: {
+            let lid = $0.id.lowercased()
+            return lid == folded
+                || lid == "home-station:\(folded)"
+                || lid == "home-station:lens:radio:\(folded)"
+                || lid == "lens:radio:\(folded)"
+        }) {
+            return exact
+        }
+        if let byName = candidates.first(where: { $0.name.lowercased() == folded }) {
+            return byName
+        }
+        return nil
+    }
+
+    private func withTimeout(seconds: Double, operation: @escaping @Sendable () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await operation() }
+            group.addTask { try? await Task.sleep(for: .seconds(seconds)) }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func fetchWithTimeout<T: Sendable>(seconds: Double, operation: @escaping @Sendable () async -> T?) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await operation() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+                return nil
+            }
+            if let first = await group.next(), let val = first {
+                group.cancelAll()
+                return val
+            }
+            let second = await group.next() ?? nil
+            group.cancelAll()
+            return second
+        }
     }
 }

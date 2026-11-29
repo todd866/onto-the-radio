@@ -143,6 +143,10 @@ private struct HomeEnvelope: Decodable {
     var shelves: [Shelf]
 }
 
+private struct HomeLibraryEnvelope: Decodable {
+    var tracks: [HomeEnvelope.Tile]
+}
+
 private struct HomeQueueEnvelope: Decodable {
     struct Pick: Decodable {
         var s: String
@@ -182,6 +186,42 @@ public enum HomeRadioClient {
             return name
         }
         return "Connected"
+    }
+
+    /// Every song on the server, liked first then most played (`/api/library`): what the watch
+    /// copies to fill its storage.
+    public static func fetchLibrary(baseURL: String, session: URLSession = .shared) async throws -> [RadioWork] {
+        let clean = RadioKeychain.normalizedServer(baseURL)
+        guard let url = URL(string: "\(clean)/api/library") else { throw HomeRadioError.invalidURL }
+        var req = URLRequest(url: url)
+        req.setValue(ManifoldRadioClient.httpUserAgent, forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 { throw HomeRadioError.unauthorized }
+        guard (200..<300).contains(code) else { throw HomeRadioError.serverError(code) }
+        let env = try JSONDecoder().decode(HomeLibraryEnvelope.self, from: data)
+        return env.tracks.compactMap { tile in
+            guard tile.kind == "song", let sha = tile.s, !sha.isEmpty else { return nil }
+            return RadioWork(
+                workId: "home:\(sha)",
+                title: tile.title,
+                creator: tile.artist ?? tile.sub,
+                year: tile.year ?? parseYear(tile.sub),
+                kind: tile.genre ?? "Library",
+                summary: tile.sub,
+                energy: tile.e ?? 0.45,
+                heaviness: tile.h ?? 0.35,
+                streamUrl: "\(clean)/api/audio/\(sha)?q=aac",
+                durationSec: tile.dur.map { Int($0.rounded()) } ?? 210,
+                vec32: nil,
+                localBookmark: nil,
+                x: tile.point?.x,
+                y: tile.point?.y,
+                artUrl: (tile.art ?? false) ? "\(clean)/api/art/\(sha)?size=600" : nil,
+                colorHex: tile.color,
+                sourceLabel: "Home server"
+            )
+        }
     }
 
     public static func fetchHome(baseURL: String, session: URLSession = .shared) async throws -> (
@@ -241,11 +281,9 @@ public enum HomeRadioClient {
                             summary: tile.sub,
                             issuer: "home-server",
                             issuerHandle: "home.library",
-                            modelId: "gemini-embedding-2",
-                            subscribers: st.count,
-                            completionRate: 0.96,
+                            modelId: "",
                             anchors: [],
-                            signatureValid: true,
+                            source: .home,
                             colorHex: tile.color,
                             artUrl: tile.logo.map { $0.hasPrefix("http") ? $0 : "\(clean)\($0)" }
                         )
@@ -260,6 +298,7 @@ public enum HomeRadioClient {
         baseURL: String,
         mood: String,
         count: Int = 18,
+        vary: Bool = false,
         session: URLSession = .shared
     ) async throws -> [RadioWork] {
         let clean = RadioKeychain.normalizedServer(baseURL)
@@ -269,7 +308,10 @@ public enum HomeRadioClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(ManifoldRadioClient.httpUserAgent, forHTTPHeaderField: "User-Agent")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["mood": mood, "n": clampedCount])
+        // "vary": the server draws a different opener each time and rests recent openers.
+        var body: [String: Any] = ["mood": mood, "n": clampedCount]
+        if vary { body["vary"] = true }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw HomeRadioError.unauthorized }
@@ -300,13 +342,19 @@ public enum HomeRadioClient {
         }
     }
 
-    public static func sendEvent(baseURL: String, pickToken: String, event: String, pos: Double, session: URLSession = .shared) async {
+    /// One play event. `pickToken` ties it to the queue that served the song; a song from the
+    /// offline store or a saved station has none, so it is named by its home track id instead.
+    public static func sendEvent(baseURL: String, pickToken: String, event: String, pos: Double,
+                                 trackID: String? = nil, session: URLSession = .shared) async {
         let clean = RadioKeychain.normalizedServer(baseURL)
-        guard !clean.isEmpty, !pickToken.isEmpty, let url = URL(string: "\(clean)/api/event") else { return }
+        guard !clean.isEmpty, !pickToken.isEmpty || !(trackID ?? "").isEmpty,
+              let url = URL(string: "\(clean)/api/event") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["pt": pickToken, "ev": event, "pos": pos])
+        var body: [String: Any] = ["ev": event, "pos": pos]
+        if !pickToken.isEmpty { body["pt"] = pickToken } else if let trackID { body["s"] = trackID }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await session.data(for: req)
     }
 

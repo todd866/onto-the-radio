@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(FoundationModels) && !os(tvOS)
+#if canImport(FoundationModels) && !os(tvOS) && !os(watchOS)
 import FoundationModels
 #endif
 
@@ -110,7 +110,7 @@ public enum AITitleFitter {
     /// Uses Apple on-device FoundationModels (iOS/macOS 26+) when available to compress
     /// an overly long track title naturally into `maxChars` without ellipses.
     public static func aiRewriteIfAvailable(_ rawTitle: String, maxChars: Int) async -> String? {
-        #if canImport(FoundationModels) && !os(tvOS)
+        #if canImport(FoundationModels) && !os(tvOS) && !os(watchOS)
         if #available(iOS 26.0, macOS 26.0, *) {
             guard SystemLanguageModel.default.isAvailable else { return nil }
             let cleanInput = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
